@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>路口</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <span id="status">连接中</span>
+    <select id="mode" aria-label="路由模式">
+      <option value="rule">规则</option>
+      <option value="global">全局</option>
+      <option value="direct">直连</option>
+    </select>
+    <button id="refresh" type="button">刷新</button>
+  </header>
+  <div class="subbar"><span id="page-host">—</span></div>
+  <div id="counts"></div>
+  <div id="error" hidden></div>
+  <main id="rows"></main>
+  <script type="module" src="popup.mjs"></script>
+</body>
+</html>

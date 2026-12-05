@@ -1,0 +1,21 @@
+# Local JavaScript tooling / test output
+/node_modules/
+/coverage/
+
+# misc
+.DS_Store
+*.pem
+
+# local environment
+.env*
+
+# generated artifacts
+/outputs/
+/work/
+
+# Swift / macOS product
+/macos/.build/
+/macos/.swiftpm/
+/macos/.tools/
+/build/
+*.xcuserstate

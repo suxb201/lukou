@@ -1,0 +1,48 @@
+# Lukou (路口) — AI Agent Guide (llms.txt)
+
+> Native macOS 14+ (Swift 6 + SwiftUI) local HTTP/SOCKS5 proxy client with decoupled group-based routing, concurrent latency testing, and a Chromium MV3 observability extension. Backed by an unmodified, SHA-256-verified Mihomo sidecar.
+
+## Hard Safety Invariants (NEVER Violate)
+1. **Never touch macOS system network settings**: Do NOT run `networksetup`, do NOT modify macOS system proxy, DNS, routing tables, or install TUN/kernel extensions.
+2. **Loopback only**: Lukou binds strictly to `127.0.0.1:17890` (`allow-lan: false`).
+3. **Never leak secrets**: Never print, log, or commit user proxy URIs, passwords, subscription URLs, or `~/.lukou/proxies.conf`. Maintain `~/.lukou` at mode `0700` and config files at `0600`.
+4. **No launch agents/daemons**: Do NOT install `LaunchAgent`, `LaunchDaemon`, or login items unless the user explicitly asks.
+
+## Prerequisites
+- macOS 14.0+ (Sonoma or newer)
+- Full Xcode at `/Applications/Xcode.app` (required for SwiftUI & Swift 6 builds; Command Line Tools alone is insufficient)
+- Node.js 18+ (for browser extension tests and `scripts/lukou-diagnose.mjs`)
+
+## One-Command Install & Verify
+```bash
+# 1. Build Lukou.app, verify Mihomo SHA-256, install browser helper & extension, launch app
+./scripts/install.sh --applications
+
+# 2. Verify installation (machine-readable JSON)
+./scripts/doctor.sh --json
+
+# 3. Run full test suite (Swift LukouKit + Node browser extension)
+./scripts/test.sh
+```
+
+## Browser Extension Final Step (Ask User)
+After `./scripts/install.sh` finishes:
+- Extension directory: `~/.lukou/browser/extension`
+- Native Messaging host name: `com.lukou.browser` (manifest installed for Helium, Chrome, Chromium, Edge, Brave)
+- Ask the user to open `chrome://extensions`, enable **Developer Mode**, click **Load unpacked**, and pick `~/.lukou/browser/extension`.
+
+## User Configuration Schema (`~/.lukou/`)
+- `proxies.conf`: One share URI per line (`ss://`, `ssr://`, `socks5://`, `trojan://`, `anytls://`, `vless://`, `vmess://`, `hysteria2://`, `tuic://`).
+- `selectors.json`: Proxy groups (default `通用代理` plus any custom groups created by the user) referencing node UUIDs and optional regex `filter` (`include` / `exclude`).
+- `rules.conf`: Surge-style rules targeting group names, `DIRECT`, `REJECT`, or `REJECT-DROP`, ending with `FINAL,DIRECT`. Ships with local/private network defaults only — never bundle opinionated third-party site lists.
+- `runtime/`: Auto-generated Mihomo runtime files — never hand-edit.
+
+## Key Repository Paths
+- `README.md` / `README.zh-CN.md`: Overview and user documentation
+- `docs/architecture.md`: Process boundaries, `LukouKit` modules, and relay semantics
+- `macos/Sources/LukouKit/`: Core library (models, parsers, config store, relay server, Mihomo driver, browser bridge)
+- `macos/Sources/Lukou/`: SwiftUI macOS application (`@Observable` `AppModel`)
+- `macos/Sources/LukouBrowserHost/`: Native Messaging stdio bridge
+- `browser-extension/`: Chromium MV3 extension (`core.mjs`, `background.mjs`, `popup.*`, `request-summary.mjs`)
+- `scripts/`: `install.sh`, `doctor.sh`, `test.sh`, `build-macos-app.sh`, `package-macos-release.sh`, `release.sh`, `lukou-diagnose.mjs`
+- `docs/workflows/`: GitHub Actions `ci.yml` and tag-triggered dual-arch `release.yml` templates

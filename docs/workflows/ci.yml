@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Swift & Browser Extension Tests
+        run: ./scripts/test.sh
+
+      - name: Build Release Lukou.app (arm64)
+        run: ./scripts/build-macos-app.sh --arch arm64
+
+      - name: Build Release Lukou.app (x86_64)
+        run: ./scripts/build-macos-app.sh --arch x86_64

@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "路口",
+  "version": "2.1.0",
+  "description": "查看当前页面经过路口的请求：成功、失败、HTTP 异常与等待中，并按域名选择出口。无需解密 HTTPS。",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArxofJFd9gb82WjllKT1Bggv6jd6B42Pz6zga/x7zL98Ak88XCOKYDJ7/kpsAIxQXOEQBdyrT4l7SVQm0EBWYOvKFSdlEdiKdCFrWjM5py1mN0+nfS2NY5OQ2oyVo2BdR+g8uwv8Fk5Cf9Y16l3P7Ls9oHSg7nlX+0r7b96C/+5OsHKsBkYovErypalMt36+fnkfcnJ3dby8UPuMErSIQavVIhrH5sZKR67ZwEiD3lsz7LOoV9SWxCbKfA7Tgr/EeYfiAyu70VR846AGCtY5g3epJa5RxtvmNZhoLDyvbJ7/rHHI6xVzca+3+JVSnQmEMER8aep59k1jf8ZrSbkLEkQIDAQAB",
+  "permissions": ["webRequest", "webNavigation", "storage", "nativeMessaging", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "incognito": "not_allowed",
+  "content_scripts": [{"matches": ["http://*/*", "https://*/*"], "js": ["video-watch.js"], "run_at": "document_start", "all_frames": true, "match_about_blank": false}],
+  "background": {"service_worker": "background.mjs", "type": "module"},
+  "action": {"default_title": "路口", "default_popup": "popup.html", "default_icon": {"16": "icons/brand-16.png", "32": "icons/brand-32.png"}},
+  "icons": {"16": "icons/brand-16.png", "32": "icons/brand-32.png", "48": "icons/brand-48.png", "128": "icons/brand-128.png"}
+}

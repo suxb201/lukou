@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a bug in Lukou or its browser extension
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Never paste proxy passwords, subscription URLs, server IPs, or personal browsing domains."
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `./scripts/doctor.sh --json`
+      render: json
+    validations:
+      required: false
