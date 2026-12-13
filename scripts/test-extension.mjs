@@ -155,3 +155,26 @@ test("ObservationTracker: restore() expires stale orphaned pending events instea
   t2.restore(structuredClone(saved), 80_000);
   assert.equal(t2.pendingIds.size, 0);
 });
+
+test("ObservationTracker: ERR_CACHE_MISS, ERR_BLOCKED_BY_ORB, and ERR_NETWORK_CHANGED never raise failure alerts", () => {
+  const tracker = new ObservationTracker("test-session");
+  tracker.seedDocument({ tabId: 9, url: "https://shop.example.cn/item", now: 1000 });
+
+  tracker.beforeRequest({ requestId: "cache-1", tabId: 9, url: "https://img.example.cn/a.jpg", type: "image" }, 1000);
+  const c1 = tracker.finished({ requestId: "cache-1", type: "image" }, { phase: "failed", errorCode: "net::ERR_CACHE_MISS" }, 4000);
+  assert.equal(c1.phase, "cancelled");
+  assert.equal(c1.slowAbort, false);
+
+  tracker.beforeRequest({ requestId: "orb-1", tabId: 9, url: "https://static.example.cn/b.js", type: "script" }, 1000);
+  const c2 = tracker.finished({ requestId: "orb-1", type: "script" }, { phase: "failed", errorCode: "net::ERR_BLOCKED_BY_ORB" }, 1050);
+  assert.equal(c2.phase, "blocked");
+
+  tracker.beforeRequest({ requestId: "net-1", tabId: 9, url: "https://api.example.cn/ping", type: "xmlhttprequest" }, 1000);
+  const c3 = tracker.finished({ requestId: "net-1", type: "xmlhttprequest" }, { phase: "failed", errorCode: "net::ERR_NETWORK_CHANGED" }, 3500);
+  assert.equal(c3.phase, "cancelled");
+  assert.equal(c3.slowAbort, false);
+
+  const alerts = tracker.tabAlerts().get(9);
+  assert.equal(alerts?.failed, 0);
+  assert.equal(alerts?.stalled, 0);
+});

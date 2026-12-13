@@ -22,11 +22,13 @@ chrome.webRequest.onBeforeRedirect.addListener(d => { if (enabled) { tracker.red
 chrome.webRequest.onCompleted.addListener(d => { if (enabled) { tracker.finished(d, { phase: "completed" }); scheduleAll(); } }, filter);
 chrome.webRequest.onErrorOccurred.addListener(d => {
   if (enabled) {
-    tracker.finished(d, { phase: "failed", errorCode: d.error });
+    const ev = tracker.finished(d, { phase: "failed", errorCode: d.error });
     scheduleAll();
-    // Expedite failure delivery so Smart Proxy can fail over immediately
-    if (timers.flush) { clearTimeout(timers.flush); timers.flush = null; }
-    schedule("flush", flush, 20);
+    // Expedite delivery only for genuine transport failures (not ad-blocks or ERR_CACHE_MISS)
+    if (ev?.phase === "failed") {
+      if (timers.flush) { clearTimeout(timers.flush); timers.flush = null; }
+      schedule("flush", flush, 20);
+    }
   }
 }, filter);
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {

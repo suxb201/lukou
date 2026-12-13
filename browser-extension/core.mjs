@@ -170,9 +170,22 @@ export class ObservationTracker {
     this.byReq.delete(d.requestId); this.pendingIds.delete(ev.id);
     const err = errorCode || d.error || null;
     let finalPhase = phase;
+    let isNonNetworkCancel = false;
     if (finalPhase === "failed" && err) {
-      if (err === "net::ERR_ABORTED") finalPhase = "cancelled";
-      else if (err.startsWith("net::ERR_BLOCKED_BY_CLIENT")) finalPhase = "blocked";
+      if (err === "net::ERR_ABORTED") {
+        finalPhase = "cancelled";
+      } else if (err.startsWith("net::ERR_BLOCKED_BY_")) {
+        finalPhase = "blocked";
+      } else if (
+        err.startsWith("net::ERR_CACHE_")
+        || err === "net::ERR_NETWORK_CHANGED"
+        || err === "net::ERR_FILE_NOT_FOUND"
+        || err === "net::ERR_DISALLOWED_URL_SCHEME"
+        || err === "net::ERR_UNKNOWN_URL_SCHEME"
+      ) {
+        finalPhase = "cancelled";
+        isNonNetworkCancel = true;
+      }
     }
     const page = ev.pageId ? this.pages.get(ev.pageId) : null;
     const isActive = ev.tabId < 0 || !ev.pageId || this.current.get(ev.tabId) === ev.pageId || this.navigating.get(ev.tabId) === ev.pageId;
@@ -190,7 +203,7 @@ export class ObservationTracker {
       phase: finalPhase, endedAt: now, statusCode: d.statusCode > 0 ? d.statusCode : ev.statusCode,
       errorCode: err ? String(err).slice(0, 96) : null, fromCache: Boolean(d.fromCache), via: d.ip || ev.via,
       stalled: false, transferStalled: false, waitingSec: 0,
-      slowAbort: finalPhase === "cancelled" && page?.closed !== true && isActive && (now - ev.startedAt) >= SLOW_ABORT_MS,
+      slowAbort: finalPhase === "cancelled" && !isNonNetworkCancel && page?.closed !== true && isActive && (now - ev.startedAt) >= SLOW_ABORT_MS,
     });
     ev.revision += 1; this.dirtyEvents.add(ev.id); this.summaryEpoch += 1;
     return ev;
