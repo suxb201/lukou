@@ -38,7 +38,7 @@ After `./scripts/install.sh` finishes:
 - `runtime/`: Auto-generated Mihomo runtime files — never hand-edit.
 
 ## Key Repository Paths
-- `README.md` / `README.zh-CN.md`: Overview and user documentation
+- `README.md`: Product showcase and overview
 - `docs/architecture.md`: Process boundaries, `LukouKit` modules, and relay semantics
 - `macos/Sources/LukouKit/`: Core library (models, parsers, config store, relay server, Mihomo driver, browser bridge)
 - `macos/Sources/Lukou/`: SwiftUI macOS application (`@Observable` `AppModel`)

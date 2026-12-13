@@ -1,65 +1,38 @@
 <div align="center">
 
-<img src="docs/assets/hero.jpg" alt="Lukou — Native macOS Local Proxy" width="100%" />
+<img src="docs/assets/icon.png" width="88" height="88" alt="路口 Lukou" />
 
-# Lukou · 路口
+# 路口 · Lukou
 
-**Native macOS local HTTP/SOCKS5 proxy — zero TUN, zero system proxy, zero MITM.**
+**macOS 原生本地 HTTP/SOCKS5 代理 —— 零 TUN、零系统代理、零 HTTPS 解密。**
 
-[![macOS 14+](https://img.shields.io/badge/macOS-14.0%2B-0b0f14?style=flat-square&logo=apple&logoColor=white)](https://www.apple.com/macos/)
-[![Swift 6](https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white)](https://swift.org/)
-[![Core: Mihomo](https://img.shields.io/badge/Core-Mihomo%20v1.19.30-3b82f6?style=flat-square)](https://github.com/MetaCubeX/mihomo)
-[![License: Unlicense](https://img.shields.io/badge/License-Unlicense-22c55e?style=flat-square)](LICENSE)
-[![AI Ready](https://img.shields.io/badge/AI%20Ready-llms.txt-a855f7?style=flat-square)](llms.txt)
+<br />
 
-**English** · [简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [`llms.txt`](llms.txt) · [Security](SECURITY.md)
+<img src="docs/assets/showcase.png" width="840" alt="路口 — 实时连接与浏览器扩展协同" />
+
+<sub><b>实时连接与浏览器扩展协同</b> · 仅监听 <code>127.0.0.1:17890</code>，不接管系统网络，网页内按域名一键切换策略</sub>
+
+<br /><br />
+
+<img src="docs/assets/showcase-smart.png" width="820" alt="路口 — 智能代理" />
+
+<sub><b>智能代理与离线国内 IP 分层</b> · 海外直连卡死 1.2s–1.5s 自动切代理并掐断旧连接，国内站点与广告拦截零误报</sub>
+
+<br /><br />
+
+<img src="docs/assets/showcase-nodes.png" width="820" alt="路口 — 节点与用途分组" />
+
+<sub><b>三层解耦路由（节点 → 分组 ← 规则）</b> · 正则自动归组、16 路并发测延迟与一键选最快，换节点不改任何规则</sub>
+
+<br /><br />
+
+<p>
+  <img src="https://img.shields.io/badge/macOS-14.0%2B-1D1D1F?style=flat-square&logo=apple&logoColor=white" alt="macOS 14.0+" />
+  <img src="https://img.shields.io/badge/Swift%206-SwiftUI-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6 · SwiftUI" />
+  <img src="https://img.shields.io/badge/Core-Mihomo%20v1.19.30-3b82f6?style=flat-square" alt="Mihomo Core" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-Unlicense-4A4A4F?style=flat-square" alt="Unlicense" />
+  </a>
+</p>
 
 </div>
-
----
-
-## Highlights
-
-- **Decoupled Routing**: `Nodes (proxies.conf) → Groups (selectors.json) ← Rules (rules.conf)`. Swap an expired node once in its group — zero rule edits, zero bundled site lists.
-- **Strict Local Boundary**: Listens only on `127.0.0.1:17890` (`allow-lan: false`). Never touches macOS system proxy, DNS, routes, or TUN; never decrypts HTTPS.
-- **Browser Extension (MV3)**: Per-domain request status, stalled `<video>` detection, live `Group → Node` exit path, and one-click rule switching with immediate connection teardown.
-- **Fast & Native**: Swift 6 + SwiftUI (`@Observable`), 16-way concurrent latency testing with one-click fastest selection, backed by a SHA-256-verified [Mihomo](https://github.com/MetaCubeX/mihomo) sidecar.
-- **8+ Protocols**: SS, SSR, SOCKS5, Trojan, AnyTLS, VLESS (Reality), VMess, Hysteria2, TUIC (v4/v5) — import via share URIs, Base64, or Surge `[Proxy]`.
-
-## Quick Install
-
-**With AI** (Claude Code / Codex / Cursor / Antigravity):
-
-```text
-Clone Lukou, read llms.txt and AGENTS.md, run ./scripts/install.sh --applications, and verify with ./scripts/doctor.sh --json. Do not touch macOS system proxy or DNS.
-```
-
-**Manual** (requires macOS 14+ and `/Applications/Xcode.app`):
-
-```bash
-git clone <repository-url> && cd lukou
-./scripts/install.sh --applications
-./scripts/doctor.sh
-```
-
-> Load the browser extension once in `chrome://extensions` → **Developer Mode** → **Load unpacked** → `~/.lukou/browser/extension`. Subsequent updates auto-reload.
-
-## Configuration (`~/.lukou/`, `0700` / `0600`)
-
-| File | Role |
-|---|---|
-| `proxies.conf` | One proxy share URI per line (never share or commit). |
-| `selectors.json` | Proxy groups (default `通用代理` + custom), regex filters, active node. |
-| `rules.conf` | Surge-style rules (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `FINAL`). |
-| `AGENTS.md` | Local config guide for AI agents (auto-maintained). |
-
-## Build, Test & Package
-
-```bash
-./scripts/test.sh                                  # Swift + browser extension tests
-./scripts/build-macos-app.sh --arch arm64          # Build signed build/Lukou.app
-./scripts/package-macos-release.sh --arch all      # Dual-arch .dmg + .zip + SHA256SUMS.txt
-./scripts/release.sh --version 2.0.0 --publish     # Test, package & publish GitHub Release
-```
-
-CI & tag-release (`v*`) workflows: [`docs/workflows/`](docs/workflows/) · License: [Unlicense](LICENSE) & [Third-Party Notices](THIRD_PARTY_NOTICES.md).
