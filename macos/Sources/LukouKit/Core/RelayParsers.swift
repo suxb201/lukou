@@ -107,14 +107,17 @@ public struct InboundEndpoint: Equatable, Sendable {
 
 public struct RelayProtocolObserver: Sendable {
   private enum Phase { case undecided, httpHeaders, socksGreeting, socksAuth, socksRequest, opaque }
+  private enum UpstreamHandshake { case none, connectReply, socksMethod, socksAuth, socksReply }
   private var phase: Phase = .undecided
+  private var upstreamHandshake: UpstreamHandshake = .none
   private var buffer = Data(), serverBuffer = Data()
-  private var waitingConnect = false, waitingSOCKS = false, detectedTunnel = false
+  private var detectedTunnel = false
   private static let maxHeaderBytes = 64 * 1024
   private static let crlfcrlf = Data([13, 10, 13, 10])
 
   public init() {}
   public var isOpaqueTunnel: Bool { detectedTunnel }
+  public var isHandshakingProxy: Bool { upstreamHandshake != .none }
 
   public mutating func observeClient(_ data: Data) -> InboundEndpoint? {
     guard !data.isEmpty, phase != .opaque else { return nil }
@@ -127,9 +130,14 @@ public struct RelayProtocolObserver: Sendable {
       switch phase {
       case .undecided:
         let b = buffer[buffer.startIndex]
-        if b == 0x05 { phase = .socksGreeting }
-        else if b >= 65 && b <= 90 { phase = .httpHeaders }
-        else { phase = .opaque; buffer.removeAll(keepingCapacity: false); return nil }
+        if b == 0x05 {
+          phase = .socksGreeting
+          upstreamHandshake = .socksMethod
+        } else if b >= 65 && b <= 90 {
+          phase = .httpHeaders
+        } else {
+          phase = .opaque; buffer.removeAll(keepingCapacity: false); return nil
+        }
 
       case .socksGreeting:
         guard buffer.count >= 2 else { return nil }
@@ -153,7 +161,7 @@ public struct RelayProtocolObserver: Sendable {
         guard buffer[buffer.startIndex] == 0x05 else { phase = .opaque; buffer.removeAll(keepingCapacity: false); return nil }
         guard let (host, port, total) = parseSOCKSAddress(atyp: buffer[buffer.startIndex + 3], from: buffer, offset: 4) else { return nil }
         buffer.removeFirst(total)
-        phase = .opaque; waitingSOCKS = true; buffer.removeAll(keepingCapacity: false)
+        phase = .opaque; buffer.removeAll(keepingCapacity: false)
         return InboundEndpoint(inbound: .socks5, host: host, port: port, isTunnel: true, isWebSocketUpgrade: false)
 
       case .httpHeaders:
@@ -178,7 +186,7 @@ public struct RelayProtocolObserver: Sendable {
 
         if method == "CONNECT" {
           let (host, port) = parseAuthority(target, fallback: headers["host"], defaultPort: 443)
-          waitingConnect = true
+          upstreamHandshake = .connectReply
           return InboundEndpoint(inbound: .httpConnect, host: host, port: port, isTunnel: true, isWebSocketUpgrade: false)
         }
         let (host, port) = parseForwardTarget(target, hostHeader: headers["host"])
@@ -192,49 +200,85 @@ public struct RelayProtocolObserver: Sendable {
     return nil
   }
 
-  public mutating func observeUpstream(_ data: Data) -> (tunnelReady: Bool, rejectedReason: String?, tunnelPayload: Data?) {
-    guard !detectedTunnel else { return (false, nil, data) }
-    guard waitingConnect || waitingSOCKS else { return (false, nil, nil) }
+  /// Strips local proxy handshake replies (SOCKS5 method/auth/connect and HTTP CONNECT 200)
+  /// so `targetPayload` contains ONLY real bytes received from the remote target server.
+  public mutating func observeUpstream(_ data: Data) -> (tunnelReady: Bool, rejectedReason: String?, targetPayload: Data?) {
+    guard !data.isEmpty else { return (false, nil, nil) }
+    if detectedTunnel || upstreamHandshake == .none {
+      return (false, nil, data)
+    }
     if serverBuffer.count + data.count > 8_192 {
-      waitingConnect = false; waitingSOCKS = false; serverBuffer.removeAll(keepingCapacity: false); return (false, nil, nil)
+      upstreamHandshake = .none; serverBuffer.removeAll(keepingCapacity: false); return (false, nil, nil)
     }
     serverBuffer.append(data)
 
-    if waitingConnect {
+    switch upstreamHandshake {
+    case .none:
+      return (false, nil, data)
+
+    case .connectReply:
       guard let range = serverBuffer.range(of: Self.crlfcrlf) else { return (false, nil, nil) }
       let head = String(data: serverBuffer[serverBuffer.startIndex..<range.lowerBound], encoding: .utf8) ?? ""
       let leftover = Data(serverBuffer[range.upperBound...])
-      serverBuffer.removeAll(keepingCapacity: false); waitingConnect = false
+      serverBuffer.removeAll(keepingCapacity: false); upstreamHandshake = .none
       let first = head.components(separatedBy: "\r\n").first ?? ""
       let code = first.split(separator: " ").dropFirst().first.flatMap { Int($0) } ?? 0
-      if (200...299).contains(code) { detectedTunnel = true; return (true, nil, leftover.isEmpty ? nil : leftover) }
-      return (false, first.isEmpty ? "HTTP \(code)" : first, nil)
-    }
-
-    if waitingSOCKS {
-      while serverBuffer.count >= 2 {
-        let v = serverBuffer[serverBuffer.startIndex]
-        if v == 0x05 && (serverBuffer.count < 4 || serverBuffer[serverBuffer.startIndex + 2] != 0x00) {
-          let m = serverBuffer[serverBuffer.startIndex + 1]; serverBuffer.removeFirst(2)
-          if m == 0xFF { waitingSOCKS = false; serverBuffer.removeAll(keepingCapacity: false); return (false, "SOCKS5 无支持认证方式", nil) }
-          continue
-        }
-        if v == 0x01 {
-          let s = serverBuffer[serverBuffer.startIndex + 1]; serverBuffer.removeFirst(2)
-          if s != 0x00 { waitingSOCKS = false; serverBuffer.removeAll(keepingCapacity: false); return (false, "SOCKS5 认证失败", nil) }
-          continue
-        }
-        break
+      if (200...299).contains(code) {
+        detectedTunnel = true
+        return (true, nil, leftover.isEmpty ? nil : leftover)
       }
-      guard serverBuffer.count >= 4, serverBuffer[serverBuffer.startIndex] == 0x05 else { return (false, nil, nil) }
-      let rep = serverBuffer[serverBuffer.startIndex + 1]
-      guard let (_, _, total) = parseSOCKSAddress(atyp: serverBuffer[serverBuffer.startIndex + 3], from: serverBuffer, offset: 4) else { return (false, nil, nil) }
-      let leftover = Data(serverBuffer[(serverBuffer.startIndex + total)...])
-      serverBuffer.removeAll(keepingCapacity: false); waitingSOCKS = false
-      if rep == 0x00 { detectedTunnel = true; return (true, nil, leftover.isEmpty ? nil : leftover) }
-      return (false, "SOCKS5 拒绝（0x\(String(rep, radix: 16))）", nil)
+      return (false, first.isEmpty ? "HTTP \(code)" : first, nil)
+
+    case .socksMethod, .socksAuth, .socksReply:
+      while true {
+        switch upstreamHandshake {
+        case .socksMethod:
+          guard serverBuffer.count >= 2 else { return (false, nil, nil) }
+          guard serverBuffer[serverBuffer.startIndex] == 0x05 else {
+            upstreamHandshake = .none; serverBuffer.removeAll(keepingCapacity: false)
+            return (false, "SOCKS5 协议版本异常", nil)
+          }
+          let m = serverBuffer[serverBuffer.startIndex + 1]
+          serverBuffer.removeFirst(2)
+          if m == 0xFF {
+            upstreamHandshake = .none; serverBuffer.removeAll(keepingCapacity: false)
+            return (false, "SOCKS5 无支持认证方式", nil)
+          }
+          upstreamHandshake = (m == 0x02) ? .socksAuth : .socksReply
+
+        case .socksAuth:
+          guard serverBuffer.count >= 2 else { return (false, nil, nil) }
+          let status = serverBuffer[serverBuffer.startIndex + 1]
+          serverBuffer.removeFirst(2)
+          if status != 0x00 {
+            upstreamHandshake = .none; serverBuffer.removeAll(keepingCapacity: false)
+            return (false, "SOCKS5 认证失败", nil)
+          }
+          upstreamHandshake = .socksReply
+
+        case .socksReply:
+          guard serverBuffer.count >= 4 else { return (false, nil, nil) }
+          guard serverBuffer[serverBuffer.startIndex] == 0x05 else {
+            upstreamHandshake = .none; serverBuffer.removeAll(keepingCapacity: false)
+            return (false, "SOCKS5 响应异常", nil)
+          }
+          let rep = serverBuffer[serverBuffer.startIndex + 1]
+          guard let (_, _, total) = parseSOCKSAddress(atyp: serverBuffer[serverBuffer.startIndex + 3], from: serverBuffer, offset: 4) else {
+            return (false, nil, nil)
+          }
+          let leftover = Data(serverBuffer[(serverBuffer.startIndex + total)...])
+          serverBuffer.removeAll(keepingCapacity: false); upstreamHandshake = .none
+          if rep == 0x00 {
+            detectedTunnel = true
+            return (true, nil, leftover.isEmpty ? nil : leftover)
+          }
+          return (false, "SOCKS5 拒绝（0x\(String(rep, radix: 16))）", nil)
+
+        default:
+          return (false, nil, nil)
+        }
+      }
     }
-    return (false, nil, nil)
   }
 
   private func parseSOCKSAddress(atyp: UInt8, from d: Data, offset: Int) -> (String, Int, Int)? {

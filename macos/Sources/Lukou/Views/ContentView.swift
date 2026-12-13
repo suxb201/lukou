@@ -63,7 +63,8 @@ struct ContentView: View {
         text: "当前为「\(model.routingMode.displayName)」模式",
         tint: LukouPalette.amber, actionTitle: "切回规则模式"
       ) { model.routingMode = .rule }
-    } else if let status = model.statusBanner {
+    }
+    if let status = model.statusBanner {
       banner(text: status, tint: LukouPalette.accent, actionTitle: "关闭") {
         model.statusBanner = nil
       }

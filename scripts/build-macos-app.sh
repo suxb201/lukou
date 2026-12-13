@@ -65,7 +65,9 @@ lukou_mihomo_path="$("$lukou_script_dir/fetch-mihomo.sh" --arch "$target_arch")"
 "$lukou_script_dir/build-macos-icon.sh" >/dev/null
 bash "$lukou_script_dir/build-browser-extension.sh" >/dev/null
 
-swift build --package-path "$lukou_package_dir" -c release --arch "$target_arch" >&2
+swift build --package-path "$lukou_package_dir" -c release --arch "$target_arch" \
+  -Xswiftc -debug-prefix-map -Xswiftc "$lukou_repo_dir=." \
+  -Xswiftc -file-prefix-map -Xswiftc "$lukou_repo_dir=." >&2
 lukou_bin_dir="$(swift build --package-path "$lukou_package_dir" -c release --arch "$target_arch" --show-bin-path)"
 
 rm -rf "$lukou_app_dir"
@@ -75,6 +77,7 @@ mkdir -p "$lukou_app_dir/Contents/MacOS" \
 
 cp "$lukou_bin_dir/Lukou" "$lukou_app_dir/Contents/MacOS/Lukou"
 cp "$lukou_bin_dir/LukouBrowserHost" "$lukou_app_dir/Contents/MacOS/LukouBrowserHost"
+strip -S -x "$lukou_app_dir/Contents/MacOS/Lukou" "$lukou_app_dir/Contents/MacOS/LukouBrowserHost"
 cp -R "$lukou_repo_dir/build/browser-extension" "$lukou_app_dir/Contents/Resources/browser-extension"
 cp "$lukou_package_dir/Support/Info.plist" "$lukou_app_dir/Contents/Info.plist"
 
@@ -88,6 +91,7 @@ cp "$lukou_package_dir/.tools/AppIcon.icns" "$lukou_app_dir/Contents/Resources/A
 cp "$lukou_repo_dir/THIRD_PARTY_NOTICES.md" "$lukou_app_dir/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp "$lukou_repo_dir/LICENSES/mihomo-GPL-3.0.txt" "$lukou_app_dir/Contents/Resources/Licenses/mihomo-GPL-3.0.txt"
 chmod 755 "$lukou_app_dir/Contents/Resources/mihomo"
+xattr -cr "$lukou_app_dir"
 
 if [ "$lukou_sign_identity" = "-" ]; then
   codesign --force --sign - "$lukou_app_dir/Contents/MacOS/LukouBrowserHost" >/dev/null 2>&1

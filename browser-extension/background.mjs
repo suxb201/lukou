@@ -20,7 +20,15 @@ chrome.webRequest.onBeforeRequest.addListener(d => { if (enabled) { tracker.befo
 chrome.webRequest.onHeadersReceived.addListener(d => { if (enabled) { tracker.headersReceived(d); scheduleAll(); } }, filter, ["responseHeaders"]);
 chrome.webRequest.onBeforeRedirect.addListener(d => { if (enabled) { tracker.redirected(d); scheduleAll(); } }, filter);
 chrome.webRequest.onCompleted.addListener(d => { if (enabled) { tracker.finished(d, { phase: "completed" }); scheduleAll(); } }, filter);
-chrome.webRequest.onErrorOccurred.addListener(d => { if (enabled) { tracker.finished(d, { phase: "failed", errorCode: d.error }); scheduleAll(); } }, filter);
+chrome.webRequest.onErrorOccurred.addListener(d => {
+  if (enabled) {
+    tracker.finished(d, { phase: "failed", errorCode: d.error });
+    scheduleAll();
+    // Expedite failure delivery so Smart Proxy can fail over immediately
+    if (timers.flush) { clearTimeout(timers.flush); timers.flush = null; }
+    schedule("flush", flush, 20);
+  }
+}, filter);
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   handleMessage(msg, sender).then(reply).catch(e => reply({ error: String(e?.message || e) }));
   return true;
@@ -41,7 +49,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 })();
 
 function resetBridge() {
-  const old = nativePort; nativePort = null; inFlight = null; online = false;
+  const old = nativePort; nativePort = null; inFlight = null; online = false; routeRevision = 0;
+  for (const v of routes.values()) v.stale = true;
   if (old) { try { old.disconnect(); } catch {} }
   schedule("badge", updateIcons, 180); schedule("notify", notifyViews, 180);
 }
@@ -54,7 +63,13 @@ function ensurePort() {
     if (nativePort !== port) return;
     const sent = inFlight; inFlight = null;
     applyReply(reply);
-    if (reply?.accepted && sent?.batch) tracker.acknowledge(sent.batch);
+    const dropBad = reply?.error === "invalid_message" || reply?.error === "invalid_batch" || reply?.error === "message_too_large";
+    if (sent?.batch && (reply?.accepted || dropBad)) {
+      tracker.acknowledge(sent.batch);
+    }
+    if (tracker.dirtyEvents.size > 0) {
+      schedule("flush", flush, reply?.accepted ? 40 : 1500);
+    }
     schedule("badge", updateIcons, 180); schedule("notify", notifyViews, 180);
   });
   port.onDisconnect.addListener(() => { if (nativePort === port) resetBridge(); });
@@ -70,7 +85,7 @@ function applyReply(r) {
   online = Boolean(r.online);
   if (r.routingMode) routingMode = r.routingMode;
   if (Array.isArray(r.routingTargets) && r.routingTargets.length) routingTargets = r.routingTargets;
-  if (typeof r.routeRevision === "number" && r.routeRevision > routeRevision) {
+  if (typeof r.routeRevision === "number" && r.routeRevision !== routeRevision) {
     routeRevision = r.routeRevision;
     for (const v of routes.values()) v.stale = true;
   }
@@ -124,9 +139,10 @@ async function handleMessage(msg, sender) {
       if (!page && activeTab?.id === tabId && activeTab.url) {
         page = tracker.seedDocument({ tabId, url: activeTab.url, title: activeTab.title || "" });
       }
-      const missing = page
-        ? tracker.hostsForPage(page.pageId).filter(h => { const c = routes.get(h); return !c || c.stale || c.rev !== routeRevision; }).slice(0, 256)
-        : [];
+      let pageHosts = page ? tracker.hostsForPage(page.pageId).slice(0, 256) : [];
+      const missing = msg.refreshRoutes
+        ? pageHosts
+        : pageHosts.filter(h => { const c = routes.get(h); return !c || c.stale || c.rev !== routeRevision; });
       if (!online || !routingTargets.length || missing.length) {
         await nativeCall({ type: "resolve-routes", protocolVersion: PROTOCOL_VERSION, requestId: crypto.randomUUID(), hosts: missing }, 5000);
       }

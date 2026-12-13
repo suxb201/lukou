@@ -11,6 +11,14 @@ public enum BrowserLocalChannel {
     timeoutSeconds: Int = 10
   ) throws -> BrowserObservationReply {
     let payload = try JSONEncoder().encode(request)
+    return try exchangeRaw(payload, socketURL: socketURL, timeoutSeconds: timeoutSeconds)
+  }
+
+  public static func exchangeRaw(
+    _ payload: Data,
+    socketURL: URL = Self.socketURL,
+    timeoutSeconds: Int = 10
+  ) throws -> BrowserObservationReply {
     guard payload.count <= BrowserObservationContract.maxBatchBytes else {
       throw BrowserObservationError.messageTooLarge
     }
@@ -178,6 +186,12 @@ public final class BrowserObservationServer: @unchecked Sendable {
       let clientFD = Darwin.accept(fd, nil, nil)
       if clientFD < 0 { break }
       _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+      // CRITICAL on macOS/BSD: accept() inherits O_NONBLOCK from listenFD!
+      // Clear O_NONBLOCK so recv/send honor SO_RCVTIMEO/SO_SNDTIMEO on multi-chunk (>8 KiB) AF_UNIX frames.
+      let flags = fcntl(clientFD, F_GETFL, 0)
+      if flags >= 0, (flags & O_NONBLOCK) != 0 {
+        _ = fcntl(clientFD, F_SETFL, flags & ~O_NONBLOCK)
+      }
 
       // Strict peer UID verification
       var euid: uid_t = 0, egid: gid_t = 0
@@ -195,7 +209,6 @@ public final class BrowserObservationServer: @unchecked Sendable {
       workerQueue.async { [weak self] in
         guard let self else { Darwin.close(clientFD); return }
         self.workerLimit.wait()
-        defer { self.workerLimit.signal() }
         self.handleClient(clientFD, handler: handler)
       }
     }
@@ -206,21 +219,28 @@ public final class BrowserObservationServer: @unchecked Sendable {
     do {
       data = try BrowserLocalChannel.receiveFrame(from: fd)
     } catch {
-      Darwin.close(fd); return
+      Darwin.close(fd)
+      workerLimit.signal()
+      return
     }
 
     guard let request = try? JSONDecoder().decode(BrowserBridgeRequest.self, from: data) else {
       let errReply = BrowserObservationReply(accepted: false, online: true, error: "invalid_message")
       if let raw = try? JSONEncoder().encode(errReply) { try? BrowserLocalChannel.sendFrame(raw, to: fd) }
-      Darwin.close(fd); return
+      Darwin.close(fd)
+      workerLimit.signal()
+      return
     }
 
-    Task {
+    Task { [weak self] in
+      defer {
+        Darwin.close(fd)
+        self?.workerLimit.signal()
+      }
       let reply = await handler(request)
       if let raw = try? JSONEncoder().encode(reply) {
         try? BrowserLocalChannel.sendFrame(raw, to: fd)
       }
-      Darwin.close(fd)
     }
   }
 }

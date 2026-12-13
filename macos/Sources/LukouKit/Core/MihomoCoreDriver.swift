@@ -7,9 +7,88 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendab
   }
 }
 
+public enum MihomoLogParser {
+  public struct ParsedLine: Equatable, Sendable {
+    public var rule: String?
+    public var chains: [String]?
+    public var upstreamError: String?
+  }
+
+  /// Parses Mihomo `info` and `warning/error/fatal` TCP/UDP log lines into normalized
+  /// group-first `chains` (e.g. `["LUKOU_GROUP_GENERAL", "LUKOU_NODE_..."]`), `rule`, and `upstreamError`.
+  public static func parse(_ line: String) -> ParsedLine? {
+    let isErr = line.contains("level=error") || line.contains("level=fatal")
+      || line.contains("level=warning") || line.contains("level=warn")
+
+    if isErr {
+      let msg = extractMsg(from: line) ?? line
+      var parsed = ParsedLine(rule: nil, chains: nil, upstreamError: msg)
+      // Format: `[TCP] dial DIRECT (match Match/) 127.0.0.1:52453 --> host:443 error: ...`
+      // or:     `[TCP] dial LUKOU_GROUP_GENERAL (match DomainSuffix/example.com) ... error: ...`
+      if let dr = msg.range(of: "dial ") {
+        let afterDial = msg[dr.upperBound...]
+        if let sp = afterDial.firstIndex(of: " ") {
+          let rawChain = String(afterDial[..<sp])
+          let chains = splitChainToken(rawChain)
+          if !chains.isEmpty { parsed.chains = chains }
+          let rest = afterDial[sp...]
+          if let mr = rest.range(of: "(match "), let end = rest[mr.upperBound...].firstIndex(of: ")") {
+            let rawRule = String(rest[mr.upperBound..<end]).trimmingCharacters(in: .whitespaces)
+            parsed.rule = normalizeMatchRule(rawRule)
+          }
+        }
+      }
+      return parsed
+    }
+
+    if let mr = line.range(of: "match "),
+      let ur = line.range(of: " using ", range: mr.upperBound..<line.endIndex)
+    {
+      let rule = String(line[mr.upperBound..<ur.lowerBound]).trimmingCharacters(in: .whitespaces)
+      let afterUsing = String(line[ur.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let firstToken = afterUsing.split(separator: " ").first.map(String.init) ?? ""
+      let chains = splitChainToken(firstToken)
+      return ParsedLine(
+        rule: rule.isEmpty ? nil : rule,
+        chains: chains.isEmpty ? nil : chains,
+        upstreamError: nil)
+    }
+
+    return nil
+  }
+
+  /// Splits `LUKOU_GROUP_GENERAL[LUKOU_NODE_ABC]` -> `["LUKOU_GROUP_GENERAL", "LUKOU_NODE_ABC"]`
+  /// and `DIRECT"` -> `["DIRECT"]`.
+  public static func splitChainToken(_ raw: String) -> [String] {
+    let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+    guard !cleaned.isEmpty else { return [] }
+    return cleaned
+      .split(whereSeparator: { $0 == "[" || $0 == "]" })
+      .map { String($0).trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }
+  }
+
+  /// Normalizes Mihomo dial-warning match text: `Match/` -> `Match`, `DomainSuffix/example.com` -> `DomainSuffix(example.com)`.
+  private static func normalizeMatchRule(_ raw: String) -> String? {
+    guard !raw.isEmpty else { return nil }
+    guard let slash = raw.firstIndex(of: "/") else { return raw }
+    let kind = String(raw[..<slash]).trimmingCharacters(in: .whitespaces)
+    let payload = String(raw[raw.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
+    guard !kind.isEmpty else { return nil }
+    return payload.isEmpty ? kind : "\(kind)(\(payload))"
+  }
+
+  private static func extractMsg(from line: String) -> String? {
+    guard let r = line.range(of: "msg=\"") else { return nil }
+    let rest = line[r.upperBound...]
+    return String(rest.hasSuffix("\"") ? rest.dropLast() : rest)
+  }
+}
+
 public actor MihomoCoreDriver: ProxyCoreDriving {
   private let executableURL: URL, runtimeDirectory: URL, configURL: URL, logURL: URL, pidURL: URL
-  private let relay = RelayServer()
+  private let relay: RelayServer
+  private let relayDebugWriter: DebugLogWriter?
   private let controllerSession: URLSession, delaySession: URLSession
   private let noRedirect: NoRedirectDelegate
 
@@ -20,6 +99,7 @@ public actor MihomoCoreDriver: ProxyCoreDriving {
   private var redactionSecrets: Set<String> = []
   private var logOffset: UInt64 = 0
   private var logFileHandle: FileHandle?
+  private var mihomoConnRelayIDs: [String: UUID] = [:]
 
   private static let maxLogBytes: UInt64 = 8 * 1024 * 1024
   private nonisolated(unsafe) static let isoFrac: ISO8601DateFormatter = {
@@ -32,9 +112,12 @@ public actor MihomoCoreDriver: ProxyCoreDriving {
 
   public init(
     executableURL: URL,
-    runtimeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".lukou/runtime", isDirectory: true)
+    runtimeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".lukou/runtime", isDirectory: true),
+    relayDebugWriter: DebugLogWriter? = nil
   ) {
     self.executableURL = executableURL; self.runtimeDirectory = runtimeDirectory
+    self.relayDebugWriter = relayDebugWriter
+    self.relay = RelayServer(relayDebugWriter: nil)
     self.configURL = runtimeDirectory.appendingPathComponent("config.yaml")
     self.logURL = runtimeDirectory.appendingPathComponent("mihomo.log")
     self.pidURL = runtimeDirectory.appendingPathComponent("mihomo.pid")
@@ -111,8 +194,11 @@ public actor MihomoCoreDriver: ProxyCoreDriving {
   public func stop() async {
     generation &+= 1
     relay.stop()
+    ingestNewLogLines()
+    flushClosedDebugRecords(olderThan: nil)
     activeRuntime = nil; activeSecret = nil; redactionSecrets.removeAll()
     try? logFileHandle?.close(); logFileHandle = nil; logOffset = 0
+    mihomoConnRelayIDs.removeAll()
 
     if let proc = process {
       process = nil
@@ -268,20 +354,51 @@ public actor MihomoCoreDriver: ProxyCoreDriving {
   public func pollRuntimeConnections() async throws -> [RelayConnection] {
     ingestNewLogLines()
     if activeRuntime != nil, let items = await fetchConnections() {
+      var liveIDs = Set<String>()
+      liveIDs.reserveCapacity(items.count)
       for item in items {
-        guard let sp = item.metadata.sourcePort.flatMap(UInt16.init),
-          let relayID = relay.origins.lookup(sourcePort: sp, at: item.start.flatMap(Self.parseRFC3339) ?? Date())
-        else { continue }
+        liveIDs.insert(item.id)
+        let relayID: UUID
+        if let cached = mihomoConnRelayIDs[item.id] {
+          relayID = cached
+        } else {
+          guard let sp = item.metadata.sourcePort.flatMap(UInt16.init),
+            let resolved = relay.origins.lookup(sourcePort: sp, at: item.start.flatMap(Self.parseRFC3339) ?? Date())
+          else { continue }
+          mihomoConnRelayIDs[item.id] = resolved
+          relayID = resolved
+        }
         let ruleText = item.rule.map { r in (item.rulePayload?.isEmpty == false) ? "\(r)(\(item.rulePayload!))" : r }
-        relay.table.annotate(id: relayID, rule: ruleText, chains: item.chains)
+        // Mihomo `/connections` returns chains leaf-to-root (`[node, group]`); normalize to group-first (`[group, node]`).
+        let normalizedChains = item.chains.map { Array($0.reversed()) }
+        relay.table.annotate(id: relayID, rule: ruleText, chains: normalizedChains)
+      }
+      if mihomoConnRelayIDs.count > liveIDs.count {
+        mihomoConnRelayIDs = mihomoConnRelayIDs.filter { liveIDs.contains($0.key) }
       }
     }
+    flushClosedDebugRecords(olderThan: Date().addingTimeInterval(-1.2))
     return relay.table.snapshot()
+  }
+
+  private func flushClosedDebugRecords(olderThan cutoff: Date?) {
+    guard let relayDebugWriter else { return }
+    let drained = relay.table.drainPendingClosed(olderThan: cutoff)
+      .filter { !$0.displayHost.isEmpty || $0.isFailure }
+    if !drained.isEmpty {
+      relayDebugWriter.appendAsync(drained.map(RelayCloseDebugRecord.init))
+    }
   }
 
   public func closeRelayConnections(matchingHosts hosts: Set<String>) async {
     guard !hosts.isEmpty else { return }
     let norm = Set(hosts.map(DomainNameGrouping.normalize))
+    for conn in relay.table.snapshot() where conn.isActive {
+      let h = DomainNameGrouping.normalize(conn.displayHost)
+      if !h.isEmpty && norm.contains(h) {
+        relay.closeSession(id: conn.id)
+      }
+    }
     await closeConnections { item in
       let h = DomainNameGrouping.normalize(item.metadata.host ?? "")
       let ip = DomainNameGrouping.normalize(item.metadata.destinationIP ?? "")
@@ -291,7 +408,19 @@ public actor MihomoCoreDriver: ProxyCoreDriving {
 
   public func closeRelayConnections(inGroup groupID: String) async {
     let rg = MihomoConfigExporter.runtimeGroupName(groupID: groupID)
+    for conn in relay.table.snapshot() where conn.isActive && conn.chains.contains(rg) {
+      relay.closeSession(id: conn.id)
+    }
     await closeConnections { $0.chains?.contains(rg) == true }
+  }
+
+  public func closeAllRelayConnections() async {
+    for conn in relay.table.snapshot() where conn.isActive {
+      relay.closeSession(id: conn.id)
+    }
+    if activeRuntime != nil {
+      _ = try? await controllerRequest(path: "/connections", method: "DELETE")
+    }
   }
 
   public func closeRelayConnection(id: UUID) async { relay.closeSession(id: id) }
@@ -315,7 +444,7 @@ public actor MihomoCoreDriver: ProxyCoreDriving {
   // MARK: - Log Tailing & Helpers
 
   private func openStrictLogFile() throws -> FileHandle {
-    let fd = Darwin.open(logURL.path, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    let fd = Darwin.open(logURL.path, O_CREAT | O_WRONLY | O_TRUNC | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     _ = Darwin.fchmod(fd, 0o600)
     return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -341,18 +470,14 @@ public actor MihomoCoreDriver: ProxyCoreDriving {
     for raw in String(decoding: complete, as: UTF8.self).split(separator: "\n") {
       let line = String(raw)
       guard let sp = ClientConnectionOrigins.extractLoopbackPort(from: line),
-        let relayID = relay.origins.lookup(sourcePort: sp, at: extractLogTimestamp(line) ?? Date())
+        let relayID = relay.origins.lookup(sourcePort: sp, at: extractLogTimestamp(line) ?? Date()),
+        let parsed = MihomoLogParser.parse(line)
       else { continue }
-      if line.contains("level=error") || line.contains("level=fatal") || line.contains("level=warning") || line.contains("level=warn") {
-        let msg = line.range(of: "msg=\"").map { String(line[$0.upperBound...].dropLast(line.hasSuffix("\"") ? 1 : 0)) } ?? line
-        relay.table.annotate(id: relayID, upstreamError: redact(msg))
-      } else if let mr = line.range(of: "match "), let ur = line.range(of: " using ", range: mr.upperBound..<line.endIndex) {
-        let rule = String(line[mr.upperBound..<ur.lowerBound]).trimmingCharacters(in: .whitespaces)
-        let chain = String(line[ur.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-          .split(separator: " ").first.map(String.init)?.trimmingCharacters(in: CharacterSet(charactersIn: "[]\""))
-          .split(separator: " ").map(String.init)
-        relay.table.annotate(id: relayID, rule: rule, chains: chain)
-      }
+      relay.table.annotate(
+        id: relayID,
+        rule: parsed.rule,
+        chains: parsed.chains,
+        upstreamError: parsed.upstreamError.map(redact))
     }
   }
 

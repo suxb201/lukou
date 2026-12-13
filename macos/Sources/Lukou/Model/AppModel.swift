@@ -84,7 +84,7 @@ final class AppModel {
     }
   }
 
-  var smartProxyEnabled: Bool = UserDefaults.standard.bool(forKey: "smartProxyEnabled") {
+  var smartProxyEnabled: Bool = UserDefaults.standard.object(forKey: "smartProxyEnabled") as? Bool ?? true {
     didSet {
       UserDefaults.standard.set(smartProxyEnabled, forKey: "smartProxyEnabled")
       if oldValue != smartProxyEnabled { Task { await reloadSmartRules() } }
@@ -116,11 +116,13 @@ final class AppModel {
   var proxyConfigText = ""
   var ruleConfigText = ""
   var relayConnections: [RelayConnection] = []
+  var connectionClockTick = 0
   var smartRules: [SmartRule] = []
   var directSuggestions: [DirectRouteSuggestion] = []
 
   // MARK: - Cached Derived State (O(1) UI reads — zero reparsing on 1Hz connection ticks!)
   private(set) var parsedRules: [RoutingRule] = []
+  private(set) var compiledRules = CompiledRuleSet(lines: [])
   private(set) var ruleFindings: [RuleFinding] = []
   private(set) var nodeByID: [UUID: ProxyNode] = [:]
   private(set) var groupsByNodeID: [UUID: [ProxyGroupDefinition]] = [:]
@@ -144,17 +146,25 @@ final class AppModel {
   @ObservationIgnored let driver: any ProxyCoreDriving
   @ObservationIgnored let configStore: EditableConfigurationStore
   @ObservationIgnored let directProbe = DirectRouteProbe()
+  @ObservationIgnored let hostGeoClassifier = HostGeoClassifier()
   @ObservationIgnored let browserServer = BrowserObservationServer()
   @ObservationIgnored let browserStore = BrowserObservationStore()
   @ObservationIgnored let relayDebug = DebugLogWriter(stem: "relay")
+  @ObservationIgnored let extensionDebug = DebugLogWriter(stem: "extension")
   @ObservationIgnored let smartDebug = DebugLogWriter(stem: "smart")
+  @ObservationIgnored var hostGeoCache: [String: HostGeoProfile] = [:]
+  @ObservationIgnored var hostGeoNextCheck: [String: Date] = [:]
   @ObservationIgnored var authoredGroups: [ProxyGroupDefinition]?
-  @ObservationIgnored var smartAbandoned = Set<String>()
+  @ObservationIgnored var smartManualAbandoned = Set<String>()
+  @ObservationIgnored var smartAutoAbandonedUntil: [String: Date] = [:]
   @ObservationIgnored var directDismissed = Set<String>()
+  @ObservationIgnored var appliedRoutingMode: RoutingMode?
+  @ObservationIgnored var lastWaitingCount = 0
   @ObservationIgnored var routeRevision = 1
   @ObservationIgnored var monitoringTask: Task<Void, Never>?
   @ObservationIgnored var delayTestTask: Task<Void, Never>?
   @ObservationIgnored var routingReloadTask: Task<Void, Never>?
+  @ObservationIgnored var statusDismissTask: Task<Void, Never>?
   @ObservationIgnored var hasPrepared = false
   @ObservationIgnored var lastDockBadge: String?
   @ObservationIgnored var pollFailures = 0
@@ -176,7 +186,7 @@ final class AppModel {
     } else {
       let bundled = Bundle.main.resourceURL?.appendingPathComponent("mihomo")
         ?? URL(fileURLWithPath: "/usr/local/bin/mihomo")
-      self.driver = MihomoCoreDriver(executableURL: bundled)
+      self.driver = MihomoCoreDriver(executableURL: bundled, relayDebugWriter: relayDebug)
     }
   }
 
@@ -212,12 +222,24 @@ final class AppModel {
     }
   }
 
+  func showStatus(_ message: String, autoDismissAfter seconds: TimeInterval = 4) {
+    statusBanner = message
+    statusDismissTask?.cancel()
+    statusDismissTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(seconds))
+      guard !Task.isCancelled, let self, self.statusBanner == message else { return }
+      self.statusBanner = nil
+    }
+  }
+
   func shutdown() async {
     monitoringTask?.cancel(); monitoringTask = nil
     delayTestTask?.cancel(); delayTestTask = nil
     routingReloadTask?.cancel(); routingReloadTask = nil
+    statusDismissTask?.cancel(); statusDismissTask = nil
     browserServer.stop()
     await driver.stop()
+    DebugLogWriter.flushAllSync()
     coreState = .stopped
     runtimeInfo = nil
   }
@@ -279,6 +301,7 @@ final class AppModel {
     let parsed = RoutingRule.parseAll(rules)
     let knownNames = Set(proxyGroups.map(\.name))
     self.parsedRules = parsed
+    self.compiledRules = CompiledRuleSet(lines: rules)
     self.ruleFindings = RuleAudit.findings(
       in: parsed, knownGroupNames: knownNames, emptyGroupNames: emptyGroupNames)
   }
@@ -299,6 +322,7 @@ final class AppModel {
         mixedPort: configuredPort, mode: routingMode, rules: effectiveRuntimeRules(),
         sendAnyTLSClientMetadata: sendAnyTLSClientMetadata)
       runtimeInfo = info
+      appliedRoutingMode = routingMode
       coreState = .running(nodeID: activeNodeID)
       pollFailures = 0
       routeRevision += 1
@@ -315,6 +339,7 @@ final class AppModel {
     coreState = .stopping
     await driver.stop()
     runtimeInfo = nil
+    appliedRoutingMode = nil
     coreState = .stopped
     routeRevision += 1
   }
@@ -325,17 +350,23 @@ final class AppModel {
   }
 
   func reloadOrRestartCore() async {
+    routingReloadTask?.cancel(); routingReloadTask = nil
     guard !nodes.isEmpty else { await stopCore(); return }
     guard isConnected else {
       if autoStartCore { await startCore() }
       return
     }
+    let modeChanged = appliedRoutingMode != nil && appliedRoutingMode != routingMode
     do {
       try await driver.reload(
         nodes: nodes, groups: proxyGroups, selectedNodeID: defaultGroup?.activeNodeID(in: nodes),
         mixedPort: configuredPort, mode: routingMode, rules: effectiveRuntimeRules(),
         sendAnyTLSClientMetadata: sendAnyTLSClientMetadata)
+      appliedRoutingMode = routingMode
       routeRevision += 1
+      if modeChanged {
+        await driver.closeAllRelayConnections()
+      }
     } catch {
       await stopCore()
       await startCore()
@@ -356,14 +387,18 @@ final class AppModel {
       lastError = "端口必须在 1024 到 65535 之间。"
       return
     }
+    if isConnected {
+      do {
+        runtimeInfo = try await driver.changePort(to: newPort)
+      } catch {
+        lastError = error.localizedDescription
+        return
+      }
+    }
     configuredPort = newPort
     UserDefaults.standard.set(newPort, forKey: "localPort")
-    guard isConnected else { return }
-    do {
-      runtimeInfo = try await driver.changePort(to: newPort)
-      statusBanner = "本地代理端口已切换为 \(newPort)"
-    } catch {
-      lastError = error.localizedDescription
+    if isConnected {
+      showStatus("本地代理端口已切换为 \(newPort)")
     }
   }
 
@@ -371,7 +406,7 @@ final class AppModel {
     guard isConnected else { return }
     do {
       try await driver.flushDNSCache()
-      statusBanner = "已清理 Mihomo DNS 缓存"
+      showStatus("已清理 Mihomo DNS 缓存")
     } catch {
       lastError = error.localizedDescription
     }
@@ -452,6 +487,7 @@ final class AppModel {
     }
 
     if latencyByID.isEmpty {
+      cancelDelayTests()
       for id in members { nodeDelays[id] = .testing }
       delayProgress = (0, members.count)
       let tested = await driver.testGroupDelay(
@@ -473,7 +509,7 @@ final class AppModel {
     }
     await selectNode(fastest.key, inGroup: groupID)
     if let name = nodeByID[fastest.key]?.name {
-      statusBanner = "「\(group.name)」已切换最快节点：\(name)（\(fastest.value)ms）"
+      showStatus("「\(group.name)」已切换最快节点：\(name)（\(fastest.value)ms）")
     }
   }
 
@@ -485,7 +521,7 @@ final class AppModel {
       while !Task.isCancelled {
         guard let self else { return }
         await self.pollTick()
-        try? await Task.sleep(for: .seconds(1))
+        try? await Task.sleep(for: .milliseconds(500))
       }
     }
   }
@@ -495,9 +531,22 @@ final class AppModel {
     do {
       let snapshot = try await driver.pollRuntimeConnections()
       pollFailures = 0
+      let now = Date()
       if snapshot != relayConnections {
         relayConnections = snapshot
         updateAttentionAndDockBadge()
+      } else if !attentionDestinations.isEmpty {
+        // Expire old failure pins after 120s even when network is idle
+        updateAttentionAndDockBadge()
+      }
+      let waitingCount = relayConnections.reduce(into: 0) { count, c in
+        if c.isActive && c.bytesDown == 0 && !c.isFailure && now.timeIntervalSince(c.startedAt) >= 1.7 {
+          count += 1
+        }
+      }
+      if waitingCount != lastWaitingCount {
+        lastWaitingCount = waitingCount
+        connectionClockTick &+= 1
       }
       await evaluateSmartAndDirectProbes()
     } catch {
@@ -510,10 +559,27 @@ final class AppModel {
 
   func updateAttentionAndDockBadge() {
     let now = Date()
+    var latestSuccessAt: [String: Date] = [:]
+    for c in relayConnections where c.bytesDown > 0 && !c.isFailure {
+      let h = DomainNameGrouping.normalize(c.displayHost)
+      guard !h.isEmpty else { continue }
+      let t = c.startedAt
+      if let prev = latestSuccessAt[h] {
+        if t > prev { latestSuccessAt[h] = t }
+      } else {
+        latestSuccessAt[h] = t
+      }
+    }
+
     var failedHosts = Set<String>()
     for c in relayConnections where RelayActivityOrder.isRecentlyFailed(c, now: now) {
-      let h = c.displayHost
-      if !h.isEmpty { failedHosts.insert(h) }
+      let h = DomainNameGrouping.normalize(c.displayHost)
+      guard !h.isEmpty else { continue }
+      let failRef = c.closedAt ?? c.startedAt
+      // Clear attention once a newer connection to the same host succeeded or Smart Proxy rescued it
+      if let succAt = latestSuccessAt[h], succAt >= failRef { continue }
+      if smartRules.contains(where: { $0.successCount > 0 && $0.matches(host: h) }) { continue }
+      failedHosts.insert(c.displayHost)
     }
     let sorted = failedHosts.sorted()
     if sorted != attentionDestinations {
@@ -534,7 +600,12 @@ final class AppModel {
     guard smartProxyEnabled, !smartRules.isEmpty else { return rules }
     let activeSmart = smartRules.map(\.ruleLine)
     var merged = rules
-    let insertIdx = merged.firstIndex(where: RuleHostMatcher.isFallbackRule) ?? merged.endIndex
+    // Insert smart domain rules after explicit user domain rules, but BEFORE IP-CIDR / GEOIP / FINAL rules
+    // so non-`no-resolve` IP/GEOIP rules can never hijack smart-proxied domains via poisoned local DNS.
+    let insertIdx = merged.firstIndex { line in
+      guard let r = RoutingRule.parse(line) else { return false }
+      return r.canonicalBucket >= 3
+    } ?? merged.endIndex
     merged.insert(contentsOf: activeSmart, at: insertIdx)
     return merged
   }

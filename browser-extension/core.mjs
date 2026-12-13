@@ -109,6 +109,21 @@ export class ObservationTracker {
       pageId = this.frames.get(`${tabId}:${d.frameId ?? 0}`) ?? this.current.get(tabId) ?? this.navigating.get(tabId) ?? null;
       if (pageId && (d.frameId ?? 0) > 0) this.frames.set(`${tabId}:${d.frameId}`, pageId);
     }
+    // Retire any previous still-pending event mapped to the same Chrome requestId (e.g. extension redirect/block)
+    const prevId = this.byReq.get(d.requestId);
+    if (prevId) {
+      const prev = this.events.get(prevId);
+      if (prev && prev.phase === "pending") {
+        prev.phase = "cancelled";
+        prev.endedAt = now;
+        prev.stalled = false;
+        prev.transferStalled = false;
+        prev.waitingSec = 0;
+        prev.revision += 1;
+        this.pendingIds.delete(prevId);
+        this.dirtyEvents.add(prevId);
+      }
+    }
     const id = crypto.randomUUID();
     const ev = {
       id, revision: 1, pageId, tabId, host: ep.host, port: ep.port, scheme: ep.scheme,
@@ -161,8 +176,15 @@ export class ObservationTracker {
     }
     const page = ev.pageId ? this.pages.get(ev.pageId) : null;
     const isActive = ev.tabId < 0 || !ev.pageId || this.current.get(ev.tabId) === ev.pageId || this.navigating.get(ev.tabId) === ev.pageId;
-    if (d.type === "main_frame" && ev.tabId >= 0 && (finalPhase === "cancelled" || finalPhase === "failed")) {
-      if (this.navigating.get(ev.tabId) === ev.pageId) this.navigating.delete(ev.tabId);
+    if (d.type === "main_frame" && ev.tabId >= 0) {
+      if (finalPhase === "cancelled") {
+        if (this.navigating.get(ev.tabId) === ev.pageId) this.navigating.delete(ev.tabId);
+      } else if (finalPhase === "failed" && ev.pageId) {
+        if (this.navigating.get(ev.tabId) === ev.pageId) this.navigating.delete(ev.tabId);
+        this.#closeOpenPages(ev.tabId, ev.pageId, now);
+        this.current.set(ev.tabId, ev.pageId);
+        this.frames.set(`${ev.tabId}:0`, ev.pageId);
+      }
     }
     Object.assign(ev, {
       phase: finalPhase, endedAt: now, statusCode: d.statusCode > 0 ? d.statusCode : ev.statusCode,
@@ -179,13 +201,14 @@ export class ObservationTracker {
     for (const id of this.pendingIds) {
       const ev = this.events.get(id);
       if (!ev || ev.phase !== "pending") { this.pendingIds.delete(id); continue; }
+      if (ev.pageId && this.pages.get(ev.pageId)?.closed) continue;
       const waited = now - ev.startedAt;
-      const media = ev.resourceType === "media" || ev.resourceType === "websocket" || ev.mimeType?.startsWith("video/") || ev.mimeType?.startsWith("audio/");
-      if (!ev.responded && !media && waited >= STALL_MS) {
+      const streaming = ev.resourceType === "media" || ev.resourceType === "websocket"
+        || ev.resourceType === "webtransport" || ev.resourceType === "eventsource"
+        || ev.mimeType?.startsWith("video/") || ev.mimeType?.startsWith("audio/");
+      if (!ev.responded && !streaming && waited >= STALL_MS) {
         const sec = Math.floor(waited / 1000);
         if (!ev.stalled || ev.waitingSec !== sec) { ev.stalled = true; ev.waitingSec = sec; changed = true; }
-      } else if (ev.responded && media && waited >= MEDIA_TRANSFER_STALL_MS && !ev.transferStalled) {
-        ev.transferStalled = true; changed = true;
       }
     }
     if (changed) this.summaryEpoch += 1;
@@ -194,13 +217,17 @@ export class ObservationTracker {
 
   tabAlerts() {
     const out = new Map();
-    for (const [tabId, pid] of this.current) {
+    const tabIds = new Set([...this.current.keys(), ...this.navigating.keys()]);
+    for (const tabId of tabIds) {
       let failed = 0, stalled = 0;
-      for (const id of this.pageEvents.get(pid) || []) {
-        const ev = this.events.get(id);
-        if (!ev) continue;
-        if (ev.phase === "failed" || ev.slowAbort || ev.transferStalled) failed += 1;
-        else if (ev.phase === "pending" && ev.stalled) stalled += 1;
+      const pids = new Set([this.current.get(tabId), this.navigating.get(tabId)].filter(Boolean));
+      for (const pid of pids) {
+        for (const id of this.pageEvents.get(pid) || []) {
+          const ev = this.events.get(id);
+          if (!ev) continue;
+          if (ev.phase === "failed" || ev.slowAbort || ev.transferStalled) failed += 1;
+          else if (ev.phase === "pending" && ev.stalled) stalled += 1;
+        }
       }
       out.set(tabId, { failed, stalled });
     }
@@ -222,8 +249,9 @@ export class ObservationTracker {
       .map(id => this.pages.get(id)).filter(Boolean).slice(0, 64)
       .map(p => ({ pageId: p.pageId, tabId: p.tabId, host: p.host, title: p.title, startedAt: p.startedAt, lastSeenAt: p.lastSeenAt, closed: p.closed }));
     const events = [], hostSet = new Set(pages.map(p => p.host));
-    for (const eid of this.dirtyEvents) {
-      const e = this.events.get(eid); if (!e) continue;
+    for (const eid of [...this.dirtyEvents]) {
+      const e = this.events.get(eid);
+      if (!e) { this.dirtyEvents.delete(eid); continue; }
       hostSet.add(e.host); events.push(this.#pub(e));
       if (events.length >= 200) break;
     }
@@ -257,7 +285,9 @@ export class ObservationTracker {
       responded: e.responded, stalled: e.stalled, transferStalled: e.transferStalled,
       slowAbort: e.slowAbort, waitingSec: e.waitingSec,
     }));
-    const payload = { sessionId: this.sessionId, sequence: this.sequence, pages, current: [...this.current.entries()].filter(([, pid]) => pageSet.has(pid)), events };
+    const eventIds = new Set(events.map(e => e.id));
+    const pendingReqs = [...this.byReq.entries()].filter(([, id]) => eventIds.has(id) && this.pendingIds.has(id));
+    const payload = { sessionId: this.sessionId, sequence: this.sequence, pages, current: [...this.current.entries()].filter(([, pid]) => pageSet.has(pid)), events, pendingReqs };
     while (events.length > 50 && JSON.stringify(payload).length > 300_000) {
       events = events.slice(Math.floor(events.length / 2));
       payload.events = events;
@@ -265,13 +295,24 @@ export class ObservationTracker {
     return payload;
   }
 
-  restore(saved) {
+  restore(saved, now = Date.now()) {
     if (!saved || typeof saved !== "object") return;
     if (saved.sessionId) this.sessionId = saved.sessionId;
     if (saved.sequence) this.sequence = saved.sequence;
     for (const p of saved.pages || []) this.pages.set(p.pageId, p);
     for (const [t, pid] of saved.current || []) if (this.pages.has(pid)) this.current.set(t, pid);
+    const liveReqIds = new Set();
+    for (const [reqId, id] of saved.pendingReqs || []) {
+      this.byReq.set(reqId, id);
+      liveReqIds.add(id);
+    }
     for (const e of saved.events || []) {
+      if (e.phase === "pending" && (!liveReqIds.has(e.id) || (now - (e.startedAt || 0)) > 15_000)) {
+        e.phase = "cancelled";
+        e.endedAt = now;
+        e.stalled = false;
+        e.waitingSec = 0;
+      }
       this.events.set(e.id, e);
       if (e.phase === "pending") this.pendingIds.add(e.id);
       if (e.pageId) { let s = this.pageEvents.get(e.pageId); if (!s) { s = new Set(); this.pageEvents.set(e.pageId, s); } s.add(e.id); }

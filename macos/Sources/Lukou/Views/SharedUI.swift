@@ -33,6 +33,9 @@ enum GroupBadge {
   static func style(for name: String) -> Style {
     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
     let lower = trimmed.lowercased()
+    if trimmed.isEmpty || trimmed == "—" || trimmed == "-" || lower == "未确认" {
+      return Style(label: trimmed.isEmpty ? "—" : trimmed, tint: LukouPalette.muted, symbol: "minus")
+    }
     if lower == "direct" { return Style(label: "DIRECT", tint: LukouPalette.muted, symbol: "arrow.right") }
     if lower == "reject" || lower == "reject-drop" {
       return Style(label: trimmed.uppercased(), tint: LukouPalette.red, symbol: "xmark.octagon")
@@ -144,5 +147,7 @@ struct GroupNodeMenu: View {
         }
       }
     }
+    .fixedSize()
+    .frame(maxWidth: 260, alignment: .leading)
   }
 }

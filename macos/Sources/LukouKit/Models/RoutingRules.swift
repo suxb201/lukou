@@ -192,9 +192,23 @@ public struct ManagedRoutingRulePlan: Equatable, Sendable {
   public let newRule: String, removeExactHosts: Set<String>, target: String
 }
 
+public enum ManagedRuleScope: Sendable {
+  case automatic, exact, suffix
+}
+
 public enum ManagedRoutingRulePolicy {
   public static func plan(
     destination: String, target: String, forceExact: Bool = false,
+    observedHosts: [String] = [], existingRules: [String] = []
+  ) -> ManagedRoutingRulePlan {
+    plan(
+      destination: destination, target: target,
+      scope: forceExact ? .exact : .automatic,
+      observedHosts: observedHosts, existingRules: existingRules)
+  }
+
+  public static func plan(
+    destination: String, target: String, scope: ManagedRuleScope,
     observedHosts: [String] = [], existingRules: [String] = []
   ) -> ManagedRoutingRulePlan {
     let host = DomainNameGrouping.normalize(destination)
@@ -205,9 +219,16 @@ public enum ManagedRoutingRulePolicy {
         removeExactHosts: [host], target: target)
     }
     let suffix = DomainNameGrouping.groupingSuffix(for: host)
-    let promote = !forceExact && (suffix == host
-      || observedHosts.contains { let n = DomainNameGrouping.normalize($0); return n != host && DomainNameGrouping.host(n, matchesSuffix: suffix) }
-      || RoutingRule.parseAll(existingRules).contains { $0.type == "DOMAIN-SUFFIX" && DomainNameGrouping.normalize($0.payload) == suffix })
+    let promote: Bool = switch scope {
+    case .exact:
+      false
+    case .suffix:
+      true
+    case .automatic:
+      suffix == host
+        || observedHosts.contains { let n = DomainNameGrouping.normalize($0); return n != host && DomainNameGrouping.host(n, matchesSuffix: suffix) }
+        || RoutingRule.parseAll(existingRules).contains { $0.type == "DOMAIN-SUFFIX" && DomainNameGrouping.normalize($0.payload) == suffix }
+    }
 
     if promote {
       var remove: Set<String> = [host, suffix]

@@ -85,3 +85,73 @@ test("request-summary: neutral group styling and route summaries", () => {
   assert.equal(summary.rows[0].suffix, "example.com");
   assert.equal(summary.rows[0].severity, "fail");
 });
+
+test("ObservationTracker: main_frame failure promotes page so popup & badge show the failed host, while download cancel preserves current page", () => {
+  const tracker = new ObservationTracker("test-session");
+  const first = tracker.seedDocument({ tabId: 5, url: "https://working.example.com/", now: 1000 });
+  assert.equal(first.host, "working.example.com");
+
+  // 1. Download click cancels main_frame -> must NOT replace current page
+  tracker.beforeNavigate({ tabId: 5, frameId: 0, url: "https://dl.example.com/file.zip", now: 2000 });
+  tracker.beforeRequest({ requestId: "dl-1", tabId: 5, url: "https://dl.example.com/file.zip", type: "main_frame" }, 2000);
+  tracker.finished({ requestId: "dl-1", type: "main_frame" }, { phase: "failed", errorCode: "net::ERR_ABORTED" }, 2100);
+  assert.equal(tracker.pageForTab(5)?.host, "working.example.com");
+  assert.equal(tracker.navigating.has(5), false);
+
+  // 2. Navigating to blocked site fails with timeout -> promotes failed page to current so popup shows it
+  tracker.beforeNavigate({ tabId: 5, frameId: 0, url: "https://blocked.example.tv/", now: 3000 });
+  tracker.beforeRequest({ requestId: "blk-1", tabId: 5, url: "https://blocked.example.tv/", type: "main_frame" }, 3000);
+  // While still pending at +2s, tabAlerts must report stalled on navigating tab
+  assert.equal(tracker.markStalled(5200), true);
+  assert.equal(tracker.tabAlerts().get(5)?.stalled, 1);
+  tracker.finished({ requestId: "blk-1", type: "main_frame" }, { phase: "failed", errorCode: "net::ERR_CONNECTION_TIMED_OUT" }, 8000);
+  assert.equal(tracker.pageForTab(5)?.host, "blocked.example.tv");
+  assert.equal(tracker.tabAlerts().get(5)?.failed, 1);
+});
+
+test("ObservationTracker: long-lived websocket and streaming media are exempt from stall/transferStalled", () => {
+  const tracker = new ObservationTracker("test-session");
+  tracker.seedDocument({ tabId: 6, url: "https://video.example.com/", now: 1000 });
+  tracker.beforeRequest({ requestId: "ws-1", tabId: 6, url: "wss://ws.example.com/live", type: "websocket" }, 1000);
+  tracker.headersReceived({ requestId: "ws-1", statusCode: 101, responseHeaders: [] });
+  tracker.beforeRequest({ requestId: "vid-1", tabId: 6, url: "https://cdn.example.com/stream.mp4", type: "media" }, 1000);
+  tracker.headersReceived({ requestId: "vid-1", statusCode: 206, responseHeaders: [{ name: "Content-Type", value: "video/mp4" }] });
+
+  assert.equal(tracker.markStalled(30_000), false);
+  const alerts = tracker.tabAlerts().get(6);
+  assert.equal(alerts?.failed, 0);
+  assert.equal(alerts?.stalled, 0);
+});
+
+test("ObservationTracker: duplicate requestId retires previous pending event without leaking orphans", () => {
+  const tracker = new ObservationTracker("test-session");
+  tracker.seedDocument({ tabId: 7, url: "https://shop.example.cn/", now: 1000 });
+  const first = tracker.beforeRequest({ requestId: "dup-1", tabId: 7, url: "https://ads.example.cn/ad.gif", type: "image" }, 1000);
+  const second = tracker.beforeRequest({ requestId: "dup-1", tabId: 7, url: "https://ads.example.cn/ad.gif", type: "image" }, 1005);
+  assert.equal(first.phase, "cancelled");
+  assert.equal(tracker.pendingIds.has(first.id), false);
+  assert.equal(tracker.pendingIds.has(second.id), true);
+
+  tracker.finished({ requestId: "dup-1", type: "image" }, { phase: "failed", errorCode: "net::ERR_BLOCKED_BY_CLIENT" }, 1010);
+  assert.equal(tracker.pendingIds.size, 0);
+  assert.equal(tracker.markStalled(10_000), false);
+  assert.equal(tracker.tabAlerts().get(7)?.stalled, 0);
+});
+
+test("ObservationTracker: restore() expires stale orphaned pending events instead of leaking zombies", () => {
+  const tracker = new ObservationTracker("test-session");
+  tracker.seedDocument({ tabId: 8, url: "https://site.example.com/", now: 1000 });
+  tracker.beforeRequest({ requestId: "live-1", tabId: 8, url: "https://site.example.com/a.js", type: "script" }, 50_000);
+  const saved = tracker.save();
+
+  // Restore 2s later: live request still tracked in byReq + pendingIds
+  const t1 = new ObservationTracker();
+  t1.restore(structuredClone(saved), 52_000);
+  assert.equal(t1.pendingIds.size, 1);
+  assert.ok(t1.byReq.has("live-1"));
+
+  // Restore 30s later: stale pending event is retired as cancelled
+  const t2 = new ObservationTracker();
+  t2.restore(structuredClone(saved), 80_000);
+  assert.equal(t2.pendingIds.size, 0);
+});

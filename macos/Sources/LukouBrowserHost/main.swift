@@ -47,11 +47,18 @@ struct LukouBrowserHostMain {
 
       var reply: BrowserObservationReply
       do {
-        reply = try BrowserLocalChannel.exchange(request, timeoutSeconds: 10)
-        // Enrich live route paths with Mihomo's actual selector chain
-        if let routes = reply.routes, !routes.isEmpty, let selections = await inspector.liveSelections() {
+        // Forward validated raw JSON bytes directly to avoid redundant JSONEncoder re-serialization
+        reply = try BrowserLocalChannel.exchangeRaw(frame, timeoutSeconds: 10)
+        // Only query Mihomo `/proxies` when a proxy route lacks an expanded node hop
+        if let routes = reply.routes,
+          routes.contains(where: { $0.kind == "proxy" && ($0.path?.count ?? 0) < 2 }),
+          let selections = await inspector.liveSelections()
+        {
           reply.routes = BrowserRoutePathPolicy.enrich(routes, selections: selections, displayNames: [:])
         }
+      } catch BrowserObservationError.messageTooLarge {
+        reply = BrowserObservationReply(
+          requestId: request.requestId, accepted: false, online: true, error: "message_too_large")
       } catch {
         // Always preserve requestId and return clear offline error (never "invalid_reply"!)
         reply = BrowserObservationReply(

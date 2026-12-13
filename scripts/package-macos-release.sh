@@ -94,7 +94,7 @@ create_dmg() {
   staging="$(mktemp -d "${TMPDIR:-/tmp}/lukou-dmg.XXXXXX")"
   trap 'rm -rf "$staging"' RETURN
 
-  cp -R "$app_bundle" "$staging/Lukou.app"
+  cp -X -R "$app_bundle" "$staging/Lukou.app"
   ln -s /Applications "$staging/Applications"
 
   rm -f "$dmg_path"
@@ -123,7 +123,7 @@ for arch in "${archs[@]}"; do
   dmg_path="$out_dir/Lukou-$release_version-macos-$arch.dmg"
 
   echo "==> Packaging ZIP: $(basename "$zip_path")" >&2
-  ditto -c -k --sequesterRsrc --keepParent "$built_app" "$zip_path"
+  ditto -c -k --norsrc --noextattr --keepParent "$built_app" "$zip_path"
   notarize_if_configured "$zip_path"
 
   echo "==> Packaging DMG: $(basename "$dmg_path")" >&2
@@ -145,7 +145,7 @@ ext_zip="$out_dir/Lukou-$release_version-browser-extension.zip"
 echo "==> Packaging browser extension: $(basename "$ext_zip")" >&2
 (
   cd "$lukou_repo_dir/build"
-  ditto -c -k --sequesterRsrc --keepParent "browser-extension" "$ext_zip"
+  ditto -c -k --norsrc --noextattr --keepParent "browser-extension" "$ext_zip"
 )
 artifacts+=("$(basename "$ext_zip")")
 

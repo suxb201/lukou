@@ -42,6 +42,7 @@ public protocol ProxyCoreDriving: Actor {
   func pollRuntimeConnections() async throws -> [RelayConnection]
   func closeRelayConnections(matchingHosts hosts: Set<String>) async
   func closeRelayConnections(inGroup groupID: String) async
+  func closeAllRelayConnections() async
   func closeRelayConnection(id: UUID) async
   func clearConnectionHistory() async
   func flushDNSCache() async throws

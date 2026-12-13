@@ -56,6 +56,21 @@ public enum RelayCloseReason: Equatable, Sendable {
   public var title: String { meta.title }
   public var isFailure: Bool { meta.isFailure }
   public var explanation: String { meta.explanation }
+
+  public var debugCode: String {
+    switch self {
+    case .clientClosed: "clientClosed"
+    case .upstreamClosed: "serverClosed"
+    case .resetByClient: "clientReset"
+    case .resetByUpstream: "serverReset"
+    case .connectFailed: "connectFailed"
+    case .silenceTimeout: "silenceTimeout"
+    case .proxyRejected: "proxyRejected"
+    case .relayStopped: "relayStopped"
+    case .cancelled: "cancelled"
+    case .unknown: "unknown"
+    }
+  }
 }
 
 public struct TLSHandshakeInfo: Equatable, Sendable {
@@ -246,7 +261,9 @@ public struct RelayConnection: Identifiable, Equatable, Sendable {
   public var isFallbackDirect: Bool {
     guard isDirectRoute, let rule else { return false }
     let lower = rule.trimmingCharacters(in: .whitespaces).lowercased()
-    return lower == "match" || lower == "final" || lower.hasPrefix("match,") || lower.hasPrefix("final,")
+    return lower == "match" || lower == "final"
+      || lower == "match/" || lower == "match()"
+      || lower.hasPrefix("match,") || lower.hasPrefix("final,")
   }
 
   public var suggestsProxy: Bool {
@@ -272,6 +289,60 @@ public enum RelayActivityOrder {
   }
 }
 
+public enum UpstreamErrorFormatter {
+  /// Turns verbose Mihomo log strings (e.g. `[TCP] dial DIRECT (match Match/) 127.0.0.1:54593 --> host:443 error: dial tcp 1.2.3.4:443: i/o timeout`)
+  /// into concise, human-readable Chinese labels suitable for table cells and Smart Proxy summaries.
+  public static func shortTitle(_ raw: String) -> String {
+    let detail = coreDetail(raw)
+    let lower = detail.lowercased()
+    if lower.contains("i/o timeout") || lower.contains("timeout") || lower.contains("timed_out") || lower.contains("deadline exceeded") {
+      return "连接超时"
+    }
+    if lower.contains("connection refused") || lower.contains("connection_refused") {
+      return "连接被拒绝"
+    }
+    if lower.contains("connection reset") || lower.contains("connection_reset") || lower.contains("reset by peer") || lower.contains("broken pipe") {
+      return "连接被重置"
+    }
+    if lower.contains("connection_closed") || lower.contains("connection_aborted") || lower.contains("empty_response") {
+      return "连接异常关闭"
+    }
+    if lower.contains("http2_protocol_error") || lower.contains("quic_protocol_error") {
+      return "传输协议异常"
+    }
+    if lower.contains("no such host") || lower.contains("couldn't find ip") || lower.contains("name_not_resolved") || lower.contains("dns") || lower.contains("nxdomain") {
+      return "DNS 解析失败"
+    }
+    if lower.contains("no route to host") || lower.contains("network is unreachable") || lower.contains("host is unreachable") || lower.contains("address_unreachable") {
+      return "网络不可达"
+    }
+    if lower.contains("tls") || lower.contains("ssl_") || lower.contains("handshake") || lower.contains("certificate") || lower.contains("x509") {
+      return "TLS 握手失败"
+    }
+    if lower.contains("socks_connection_failed") || lower.contains("tunnel_connection_failed") {
+      return "代理连接失败"
+    }
+    if lower.contains("eof") {
+      return "远端中断"
+    }
+    if lower.contains("reject") {
+      return "策略拒绝"
+    }
+    if detail.count <= 24 { return detail }
+    return String(detail.prefix(23)) + "…"
+  }
+
+  /// Strips the `[TCP] dial ... 127.0.0.1:port --> host:port error: ` prefix if present.
+  public static func coreDetail(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let r = trimmed.range(of: "error: ") {
+      let tail = trimmed[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+      if !tail.isEmpty { return tail }
+    }
+    return trimmed
+  }
+}
+
 public enum RelayRowStatus: Equatable, Sendable {
   case failed(String)
   case waiting
@@ -282,13 +353,14 @@ public enum RelayRowStatus: Equatable, Sendable {
   public static func classify(_ c: RelayConnection, now: Date = Date()) -> Self {
     if c.isRejectRoute { return .rejected }
     if c.isFailure {
-      if let err = c.upstreamError, !err.isEmpty { return .failed(err) }
+      if let err = c.upstreamError, !err.isEmpty { return .failed(UpstreamErrorFormatter.shortTitle(err)) }
       return .failed(c.closeReason?.title ?? "失败")
     }
     if c.isActive {
       if c.bytesDown == 0 && now.timeIntervalSince(c.startedAt) >= 1.7 { return .waiting }
       return .active
     }
+    if c.bytesDown > 0 { return .closed("已完成") }
     return .closed(c.closeReason?.title ?? "已关闭")
   }
 

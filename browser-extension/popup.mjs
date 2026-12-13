@@ -1,5 +1,5 @@
 import { BUILD_ID } from "./build-id.mjs";
-import { policyLabel, policyTone, suspectRouteLabel } from "./request-summary.mjs";
+import { policyLabel, policyTone, suspectReason, suspectRouteLabel } from "./request-summary.mjs";
 
 const els = {
   status: document.getElementById("status"),
@@ -12,15 +12,16 @@ const els = {
 };
 
 let state = null;
+let lastPageId = null;
 let expanded = new Set();
 let memorySeen = {};
 let editingSelect = null;
 let refreshQueued = false;
 
-async function refresh() {
+async function refresh(forceRoutes = false) {
   if (editingSelect) { refreshQueued = true; return; }
   try {
-    const snap = await chrome.runtime.sendMessage({ type: "snapshot", memorySeen });
+    const snap = await chrome.runtime.sendMessage({ type: "snapshot", memorySeen, refreshRoutes: forceRoutes });
     if (!snap || snap.error === "unknown_message" || (snap.buildId && snap.buildId !== BUILD_ID) || !("buildId" in snap)) {
       showReloadBanner();
       return;
@@ -28,7 +29,12 @@ async function refresh() {
     if (snap.error) { showError(snap.error); return; }
     clearError();
     state = snap;
-    if (snap.page?.pageId) {
+    const nextPageId = snap.page?.pageId || null;
+    if (nextPageId !== lastPageId) {
+      lastPageId = nextPageId;
+      memorySeen = {};
+    }
+    if (nextPageId) {
       for (const r of snap.rows || []) {
         if (r.severity === "fail") memorySeen[r.suffix] = { severity: "fail", targetId: r.route?.targetId };
       }
@@ -71,7 +77,7 @@ function render() {
           suffix: sub.host,
           total: sub.total,
           severity: sub.failed ? "fail" : sub.stalled ? "wait" : sub.http ? "http" : "ok",
-          reason: sub.lastError || (sub.lastStatus >= 400 ? `HTTP ${sub.lastStatus}` : "正常"),
+          reason: suspectReason(sub) || "正常",
           mixed: false,
           route: sub.route,
           isFallback: Boolean(sub.route?.isFallback),
@@ -90,8 +96,10 @@ function renderRow(row, { scope, targets, optionsHtml, defaultGroup, isSub = fal
   const left = document.createElement("div");
   left.className = "host-cell";
   const canExpand = !isSub && row.hosts.length > 1;
+  const isTemp = Boolean(row.route?.isTemporary);
   const exitPath = row.route?.path?.length > 1 ? ` · ${row.route.path[row.route.path.length - 1]}` : "";
-  left.innerHTML = `<span class="domain">${canExpand ? (expanded.has(row.suffix) ? "▾ " : "▸ ") : ""}${esc(row.suffix)}</span><span class="meta">${row.total} · ${esc(row.reason)}${esc(exitPath)}</span>`;
+  const tempBadge = isTemp ? `<span class="temp-tag">临时</span>` : "";
+  left.innerHTML = `<span class="domain">${canExpand ? (expanded.has(row.suffix) ? "▾ " : "▸ ") : ""}${esc(row.suffix)}${tempBadge}</span><span class="meta">${row.total} · ${esc(row.reason)}${esc(exitPath)}</span>`;
   if (canExpand) {
     left.classList.add("clickable");
     left.addEventListener("click", () => {
@@ -110,7 +118,7 @@ function renderRow(row, { scope, targets, optionsHtml, defaultGroup, isSub = fal
   sel.value = currentId;
   sel.title = suspectRouteLabel(row.route);
   sel.dataset.tone = row.mixed ? "mixed" : policyTone(row.route || { label: "未确认" });
-  if (row.isFallback) sel.dataset.fallback = "true";
+  if (row.isFallback || isTemp) sel.dataset.fallback = "true";
   sel.disabled = !state.online || !targets.length;
 
   sel.addEventListener("focus", () => { editingSelect = sel; });
@@ -121,7 +129,18 @@ function renderRow(row, { scope, targets, optionsHtml, defaultGroup, isSub = fal
   sel.addEventListener("change", () => applyRoute(sel, row.suffix, sel.value, scope));
   right.appendChild(sel);
 
-  if (!isSub && defaultGroup && row.route?.kind !== "proxy") {
+  if (!isSub && isTemp && row.route?.targetId) {
+    const pin = document.createElement("button");
+    pin.className = "quick-btn pin";
+    pin.textContent = "固定";
+    pin.title = "将此临时智能代理规则永久写入 rules.conf";
+    pin.disabled = !state.online;
+    pin.addEventListener("click", e => {
+      e.stopPropagation();
+      applyRoute(sel, row.suffix, row.route.targetId, "suffix");
+    });
+    right.appendChild(pin);
+  } else if (!isSub && defaultGroup && row.route?.kind !== "proxy") {
     const quick = document.createElement("button");
     quick.className = "quick-btn";
     quick.textContent = "代理";
@@ -183,7 +202,7 @@ function clearError() {
 }
 
 els.error.addEventListener("click", clearError);
-els.refresh.addEventListener("click", () => refresh());
+els.refresh.addEventListener("click", () => refresh(true));
 els.mode.addEventListener("change", async () => {
   clearError();
   const res = await chrome.runtime.sendMessage({ type: "setMode", mode: els.mode.value });
@@ -199,5 +218,5 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[ch]));
 }
 
-refresh();
-setInterval(() => refresh(), 3000);
+refresh(true);
+setInterval(() => refresh(false), 3000);

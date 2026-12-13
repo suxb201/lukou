@@ -14,11 +14,19 @@ public final class RelayServer: @unchecked Sendable {
   private var upstreamPort: UInt16 = 0
   private let ownerResolver: SocketOwnerResolver
 
-  public let table = RelayConnectionTable()
+  public let table: RelayConnectionTable
   public let origins = ClientConnectionOrigins()
 
-  public init() {
+  public init(relayDebugWriter: DebugLogWriter? = nil) {
     self.ownerResolver = SocketOwnerResolver(listeningPort: 0)
+    if let relayDebugWriter {
+      self.table = RelayConnectionTable(onClosed: { conn in
+        guard !conn.displayHost.isEmpty || conn.isFailure else { return }
+        relayDebugWriter.appendAsync([RelayCloseDebugRecord(connection: conn)])
+      })
+    } else {
+      self.table = RelayConnectionTable()
+    }
   }
 
   public func start(listeningOn port: UInt16, upstreamPort: UInt16) async throws {
@@ -176,6 +184,7 @@ private final class ProxyRelaySession: @unchecked Sendable {
   private var upstreamReady = false
   private var clientFIN = false
   private var serverFIN = false
+  private var firstFINFromClient: Bool?
   private var upstreamSourcePort: UInt16?
   private var lingerTimer: DispatchWorkItem?
   private static let readChunkSize = 256 * 1024
@@ -235,7 +244,16 @@ private final class ProxyRelaySession: @unchecked Sendable {
       case .waiting(let err):
         self.finish(reason: .connectFailed("本地核心拒绝连接：\(err.localizedDescription)"))
       case .failed(let err):
-        self.finish(reason: Self.isReset(err) ? .resetByUpstream : .connectFailed(err.localizedDescription))
+        if !self.upstreamReady {
+          self.finish(reason: .connectFailed(err.localizedDescription))
+        } else if self.clientFIN || self.serverFIN {
+          let closer = self.firstFINFromClient ?? false
+          self.finish(reason: closer ? .clientClosed : .upstreamClosed)
+        } else if Self.isReset(err) {
+          self.finish(reason: .resetByUpstream)
+        } else {
+          self.finish(reason: .upstreamClosed)
+        }
       case .cancelled:
         self.finish(reason: .upstreamClosed)
       default: break
@@ -295,18 +313,20 @@ private final class ProxyRelaySession: @unchecked Sendable {
   private func handleEOF(fromClient: Bool, dest: NWConnection, sentFinal: Bool) {
     guard !closed else { return }
     table.noteHalfClose(id: id, fromClient: fromClient)
+    if firstFINFromClient == nil { firstFINFromClient = fromClient }
     if fromClient { clientFIN = true } else { serverFIN = true }
 
     let finalizeHalfClose: @Sendable () -> Void = { [weak self] in
       guard let self else { return }
       self.queue.async {
         guard !self.closed else { return }
+        let closerIsClient = self.firstFINFromClient ?? fromClient
         if self.clientFIN && self.serverFIN {
-          self.finish(reason: fromClient ? .clientClosed : .upstreamClosed)
+          self.finish(reason: closerIsClient ? .clientClosed : .upstreamClosed)
         } else {
           self.lingerTimer?.cancel()
           let timer = DispatchWorkItem { [weak self = self] in
-            self?.finish(reason: fromClient ? .clientClosed : .upstreamClosed)
+            self?.finish(reason: closerIsClient ? .clientClosed : .upstreamClosed)
           }
           self.lingerTimer = timer
           self.queue.asyncAfter(deadline: .now() + .seconds(10), execute: timer)

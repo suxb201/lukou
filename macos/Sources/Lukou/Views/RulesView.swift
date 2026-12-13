@@ -12,6 +12,7 @@ struct RulesView: View {
   @State private var sortOrder: [KeyPathComparator<RoutingRule>] = [.init(\.id, order: .forward)]
   @State private var newType = "DOMAIN-SUFFIX"
   @State private var newPayload = ""
+  @State private var allLaneTarget: ProxyRouteTarget?
   @State private var composerError: String?
   @State private var editingRule: RoutingRule?
   @State private var showingFindings = false
@@ -22,10 +23,17 @@ struct RulesView: View {
 
   private var currentTarget: ProxyRouteTarget {
     switch lane {
-    case .group(let id): .group(id)
-    case .direct: .direct
-    case .reject: .reject
-    default: model.defaultGroup.map { .group($0.id) } ?? .direct
+    case .group(let id): return .group(id)
+    case .direct: return .direct
+    case .reject: return .reject
+    default:
+      if let chosen = allLaneTarget {
+        if case .group(let gid) = chosen, !model.proxyGroups.contains(where: { $0.id == gid }) {
+          return model.defaultGroup.map { .group($0.id) } ?? .direct
+        }
+        return chosen
+      }
+      return model.defaultGroup.map { .group($0.id) } ?? .direct
     }
   }
 
@@ -116,6 +124,7 @@ struct RulesView: View {
             }
           }
           .controlSize(.small)
+          .fixedSize()
         }
         if !model.ruleFindings.isEmpty {
           Button { showingFindings.toggle() } label: {
@@ -148,12 +157,14 @@ struct RulesView: View {
     return VStack(spacing: 0) {
       // Top bar: group node switcher + search + quick add
       HStack(spacing: 10) {
-        if case .group(let id) = lane, let g = model.proxyGroups.first(where: { $0.id == id }) {
+        if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          case .group(let id) = lane, let g = model.proxyGroups.first(where: { $0.id == id })
+        {
           let style = GroupBadge.style(for: g.name)
           Label(style.label, systemImage: style.symbol).font(.headline).foregroundStyle(style.tint)
           GroupNodeMenu(model: model, group: g)
         } else {
-          Text(searchText.isEmpty ? laneTitle : "搜索结果（\(rows.count)）").font(.headline)
+          Text(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? laneTitle : "搜索结果（\(rows.count)）").font(.headline)
         }
 
         Spacer()
@@ -172,17 +183,40 @@ struct RulesView: View {
           Text("DOMAIN").tag("DOMAIN")
           Text("DOMAIN-KEYWORD").tag("DOMAIN-KEYWORD")
           Text("IP-CIDR").tag("IP-CIDR")
+          Text("IP-CIDR6").tag("IP-CIDR6")
         }
         .labelsHidden()
         .frame(width: 145)
 
-        TextField("example.com", text: $newPayload)
-          .textFieldStyle(.roundedBorder)
-          .onSubmit { submitNewRule() }
+        TextField(
+          newType.hasPrefix("IP-CIDR") ? "如 198.51.100.0/24" : "输入域名或粘贴链接（如 example.com）",
+          text: $newPayload
+        )
+        .textFieldStyle(.roundedBorder)
+        .onSubmit { submitNewRule() }
 
-        Button("添加到「\(model.targetName(for: currentTarget))」") { submitNewRule() }
-          .buttonStyle(.bordered)
-          .disabled(newPayload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        if case .all = lane {
+          Picker("", selection: Binding(
+            get: { currentTarget },
+            set: { allLaneTarget = $0 }
+          )) {
+            ForEach(model.proxyGroups) { Text($0.name).tag(ProxyRouteTarget.group($0.id)) }
+            Text("DIRECT").tag(ProxyRouteTarget.direct)
+            Text("REJECT").tag(ProxyRouteTarget.reject)
+          }
+          .labelsHidden()
+          .fixedSize()
+
+          Button("添加") { submitNewRule() }
+            .buttonStyle(.borderedProminent)
+            .fixedSize()
+            .disabled(newPayload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } else {
+          Button("添加到「\(model.targetName(for: currentTarget))」") { submitNewRule() }
+            .buttonStyle(.bordered)
+            .fixedSize()
+            .disabled(newPayload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
       }
       .padding(.horizontal, 14)
       .padding(.bottom, 8)
@@ -205,12 +239,14 @@ struct RulesView: View {
             }
           }
           .controlSize(.small)
+          .fixedSize()
           Button("删除所选", role: .destructive) {
             let ids = selectedRuleIDs
             selectedRuleIDs.removeAll()
             Task { await model.deleteRules(ids: ids) }
           }
           .controlSize(.small)
+          .fixedSize()
           Spacer()
         }
         .padding(.horizontal, 14)
@@ -254,7 +290,7 @@ struct RulesView: View {
           }
           .menuStyle(.borderlessButton)
         }
-        .width(110)
+        .width(min: 110, ideal: 135)
       }
       .alternatingRowBackgrounds(.disabled)
       .contextMenu(forSelectionType: Int.self) { ids in
@@ -268,8 +304,19 @@ struct RulesView: View {
         }
         Divider()
         Button("删除", role: .destructive) {
+          selectedRuleIDs.removeAll()
           Task { await model.deleteRules(ids: ids) }
         }
+      } primaryAction: { ids in
+        if let id = ids.first, let rule = model.parsedRules.first(where: { $0.id == id }) {
+          editingRule = rule
+        }
+      }
+      .onDeleteCommand {
+        guard !selectedRuleIDs.isEmpty else { return }
+        let ids = selectedRuleIDs
+        selectedRuleIDs.removeAll()
+        Task { await model.deleteRules(ids: ids) }
       }
     }
   }
@@ -339,6 +386,7 @@ private struct RuleEditorSheet: View {
         }
       }
       .formStyle(.grouped)
+      .fixedSize(horizontal: false, vertical: true)
       if let err = errorMessage { Text(err).foregroundStyle(LukouPalette.red).font(.callout) }
       HStack {
         Spacer()

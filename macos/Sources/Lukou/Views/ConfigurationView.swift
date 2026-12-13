@@ -5,6 +5,7 @@ import SwiftUI
 struct ConfigurationView: View {
   @Bindable var model: AppModel
   @State private var portText = ""
+  @State private var portError: String?
   @State private var showingPortEditor = false
   @State private var copiedTag: String?
 
@@ -32,6 +33,7 @@ struct ConfigurationView: View {
             Text(String(model.activeLocalPort)).monospacedDigit()
             Button("修改…") {
               portText = String(model.configuredPort)
+              portError = nil
               showingPortEditor = true
             }
             .controlSize(.small)
@@ -49,7 +51,7 @@ struct ConfigurationView: View {
               Button("在 Finder 显示") { NSWorkspace.shared.activateFileViewerSelecting([extURL]) }
                 .controlSize(.small)
             }
-            Button("重新安装桥接") { model.installBrowserIntegrationIfBundled() }
+            Button("重新安装桥接") { model.installBrowserIntegrationIfBundled(reportStatus: true) }
               .controlSize(.small)
           }
         }
@@ -70,6 +72,7 @@ struct ConfigurationView: View {
               Task {
                 await model.loadAllFromDisk()
                 await model.reloadOrRestartCore()
+                model.showStatus("已从磁盘重载配置（\(model.nodes.count) 节点 · \(model.rules.count) 规则）")
               }
             }
             .controlSize(.small)
@@ -110,20 +113,35 @@ struct ConfigurationView: View {
   private var portPopover: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text("本地回环端口（1024–65535）").font(.headline)
-      TextField("17890", text: $portText).textFieldStyle(.roundedBorder).frame(width: 140)
+      TextField("17890", text: $portText)
+        .textFieldStyle(.roundedBorder)
+        .frame(width: 160)
+        .onSubmit { applyPort() }
+      if let err = portError {
+        Text(err).font(.caption).foregroundStyle(LukouPalette.red)
+      }
       HStack {
         Spacer()
         Button("取消") { showingPortEditor = false }
-        Button("应用") {
-          if let port = Int(portText.trimmingCharacters(in: .whitespaces)) {
-            showingPortEditor = false
-            Task { await model.changeLocalPort(to: port) }
-          }
-        }
-        .buttonStyle(.borderedProminent)
+          .keyboardShortcut(.cancelAction)
+        Button("应用") { applyPort() }
+          .buttonStyle(.borderedProminent)
+          .keyboardShortcut(.defaultAction)
       }
     }
     .padding(14)
+  }
+
+  private func applyPort() {
+    guard let port = Int(portText.trimmingCharacters(in: .whitespaces)),
+      (1_024...65_535).contains(port)
+    else {
+      portError = "请输入 1024–65535 之间的整数端口。"
+      return
+    }
+    portError = nil
+    showingPortEditor = false
+    Task { await model.changeLocalPort(to: port) }
   }
 
   private func copy(_ text: String, tag: String) {

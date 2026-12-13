@@ -89,9 +89,14 @@ public final class RelayConnectionTable: @unchecked Sendable {
   private var closed: [RelayConnection] = []
   private var closedByID: [UUID: Int] = [:]
   private var annotations: [UUID: Annotation] = [:]
+  private var pendingDebugCloseIDs: [UUID] = []
   public let closedLimit: Int
+  private let onClosed: (@Sendable (RelayConnection) -> Void)?
 
-  public init(closedLimit: Int = 300) { self.closedLimit = closedLimit }
+  public init(closedLimit: Int = 300, onClosed: (@Sendable (RelayConnection) -> Void)? = nil) {
+    self.closedLimit = closedLimit
+    self.onClosed = onClosed
+  }
 
   public func open(id: UUID, clientPort: UInt16, at now: Date = Date()) {
     lock.lock(); defer { lock.unlock() }
@@ -114,7 +119,6 @@ public final class RelayConnectionTable: @unchecked Sendable {
     e.connection.bytesUp += Int64(data.count)
     if e.connection.firstClientByteAt == nil { e.connection.firstClientByteAt = now }
     e.connection.lastActivityAt = now
-    e.sampler.noteClientWrite(at: now)
 
     if !e.parser.isOpaqueTunnel {
       if let ep = e.parser.observeClient(data) {
@@ -123,32 +127,43 @@ public final class RelayConnectionTable: @unchecked Sendable {
         if ep.port > 0 { e.connection.port = ep.port }
         if ep.isWebSocketUpgrade { e.connection.isWebSocket = true }
       }
-    } else if e.connection.tls?.clientHelloAt == nil, let hello = e.clientTLS.feed(data),
-      let parsed = TLSHelloParser.parseClientHello(hello)
-    {
-      var tls = e.connection.tls ?? TLSHandshakeInfo()
-      tls.sni = parsed.sni; tls.clientALPN = parsed.alpn; tls.offeredTLS13 = parsed.tls13
-      tls.clientHelloAt = now
-      e.connection.tls = tls
-      if e.connection.host.isEmpty, let sni = parsed.sni { e.connection.host = sni }
+      // Only start turnaround sampling when sending real target bytes (not local SOCKS5/CONNECT handshake)
+      if !e.parser.isHandshakingProxy {
+        e.sampler.noteClientWrite(at: now)
+      }
+    } else {
+      e.sampler.noteClientWrite(at: now)
+      if e.connection.tls?.clientHelloAt == nil, let hello = e.clientTLS.feed(data),
+        let parsed = TLSHelloParser.parseClientHello(hello)
+      {
+        var tls = e.connection.tls ?? TLSHandshakeInfo()
+        tls.sni = parsed.sni; tls.clientALPN = parsed.alpn; tls.offeredTLS13 = parsed.tls13
+        tls.clientHelloAt = now
+        e.connection.tls = tls
+        if e.connection.host.isEmpty, let sni = parsed.sni { e.connection.host = sni }
+      }
     }
   }
 
   public func noteUpstreamBytes(id: UUID, data: Data, at now: Date = Date()) {
     lock.lock(); defer { lock.unlock() }
     guard let e = active[id] else { return }
-    e.connection.bytesDown += Int64(data.count)
-    if e.connection.firstUpstreamByteAt == nil { e.connection.firstUpstreamByteAt = now }
     e.connection.lastActivityAt = now
-    e.sampler.noteServerWrite(at: now)
-    e.connection.turnaround = e.sampler.summary
 
     let res = e.parser.observeUpstream(data)
     if let rejected = res.rejectedReason {
       e.connection.closeReason = .proxyRejected(rejected)
     }
-    if let tunnelData = res.tunnelPayload, e.connection.tls?.serverHelloAt == nil,
-      let hello = e.serverTLS.feed(tunnelData),
+
+    // Only count real target-server bytes (exclude local Mihomo SOCKS5/CONNECT handshake replies!)
+    guard let payload = res.targetPayload, !payload.isEmpty else { return }
+    e.connection.bytesDown += Int64(payload.count)
+    if e.connection.firstUpstreamByteAt == nil { e.connection.firstUpstreamByteAt = now }
+    e.sampler.noteServerWrite(at: now)
+    e.connection.turnaround = e.sampler.summary
+
+    if e.parser.isOpaqueTunnel, e.connection.tls?.serverHelloAt == nil,
+      let hello = e.serverTLS.feed(payload),
       let parsed = TLSHelloParser.parseServerHello(hello)
     {
       var tls = e.connection.tls ?? TLSHandshakeInfo()
@@ -166,22 +181,30 @@ public final class RelayConnectionTable: @unchecked Sendable {
   }
 
   public func close(id: UUID, reason: RelayCloseReason, at now: Date = Date()) {
-    lock.lock(); defer { lock.unlock() }
-    guard let e = active.removeValue(forKey: id) else { return }
-    var conn = e.connection
-    conn.closedAt = now
-    conn.lastActivityAt = now
-    if conn.closeReason == nil || reason.isFailure { conn.closeReason = reason }
-    if let ann = annotations[id] { apply(ann, to: &conn) }
+    let closedConn: RelayConnection? = lock.withLock {
+      guard let e = active.removeValue(forKey: id) else { return nil }
+      var conn = e.connection
+      conn.closedAt = now
+      conn.lastActivityAt = now
+      if conn.closeReason == nil || (conn.closeReason?.isFailure == false && reason.isFailure) {
+        conn.closeReason = reason
+      }
+      if let ann = annotations[id] { apply(ann, to: &conn) }
 
-    closed.append(conn)
-    if closed.count > closedLimit {
-      let overflow = closed.count - closedLimit
-      for evicted in closed.prefix(overflow) { annotations.removeValue(forKey: evicted.id) }
-      closed.removeFirst(overflow)
-      rebuildClosedIndexLocked()
-    } else {
-      closedByID[id] = closed.count - 1
+      closed.append(conn)
+      pendingDebugCloseIDs.append(id)
+      if closed.count > closedLimit {
+        let overflow = closed.count - closedLimit
+        for evicted in closed.prefix(overflow) { annotations.removeValue(forKey: evicted.id) }
+        closed.removeFirst(overflow)
+        rebuildClosedIndexLocked()
+      } else {
+        closedByID[id] = closed.count - 1
+      }
+      return conn
+    }
+    if let closedConn {
+      onClosed?(closedConn)
     }
   }
 
@@ -215,12 +238,32 @@ public final class RelayConnectionTable: @unchecked Sendable {
     return out
   }
 
+  /// Drains closed connections ready for debug logging (after Mihomo log attribution has landed).
+  public func drainPendingClosed(olderThan cutoff: Date? = nil) -> [RelayConnection] {
+    lock.lock(); defer { lock.unlock() }
+    guard !pendingDebugCloseIDs.isEmpty else { return [] }
+    var drained: [RelayConnection] = []
+    var remaining: [UUID] = []
+    for id in pendingDebugCloseIDs {
+      guard let idx = closedByID[id], idx < closed.count else { continue }
+      let conn = closed[idx]
+      let ready = cutoff.map { (conn.closedAt ?? .distantPast) <= $0 } ?? true
+      if ready || conn.rule != nil || conn.upstreamError != nil {
+        drained.append(conn)
+      } else {
+        remaining.append(id)
+      }
+    }
+    pendingDebugCloseIDs = remaining
+    return drained
+  }
+
   public func clearHistory(idleThreshold: TimeInterval = 30, now: Date = Date()) {
     lock.lock(); defer { lock.unlock() }
     for c in closed { annotations.removeValue(forKey: c.id) }
     closed.removeAll(keepingCapacity: true)
     closedByID.removeAll(keepingCapacity: true)
-    // Also remove stale idle active entries if needed? Keep real open sockets intact; only clear closed.
+    pendingDebugCloseIDs.removeAll(keepingCapacity: true)
     _ = idleThreshold; _ = now
   }
 

@@ -243,7 +243,7 @@ public enum ProxyURIParser {
   // MARK: - Shared Helpers
 
   public static func decodeBase64URL(_ raw: String) -> Data? {
-    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    var s = raw.components(separatedBy: .whitespacesAndNewlines).joined()
       .replacingOccurrences(of: "-", with: "+")
       .replacingOccurrences(of: "_", with: "/")
     let rem = s.count % 4

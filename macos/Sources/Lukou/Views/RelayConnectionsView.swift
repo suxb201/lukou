@@ -27,6 +27,7 @@ struct RelayConnectionsView: View {
   }
 
   private var filteredRows: [Row] {
+    _ = model.connectionClockTick
     let now = Date()
     let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
@@ -71,6 +72,15 @@ struct RelayConnectionsView: View {
     return (p50, p90)
   }
 
+  private var anomalyCount: Int {
+    _ = model.connectionClockTick
+    let now = Date()
+    return model.relayConnections.reduce(into: 0) { count, conn in
+      let st = RelayRowStatus.classify(conn, now: now)
+      if st.isFailure || st == .waiting { count += 1 }
+    }
+  }
+
   var body: some View {
     let rows = filteredRows
     let selectedRow = rows.first { $0.id == selectedID }
@@ -78,12 +88,20 @@ struct RelayConnectionsView: View {
     VStack(spacing: 0) {
       filterBar(rows: rows)
       Divider()
-      VSplitView {
-        tableView(rows: rows)
-          .frame(minHeight: 280)
-        if let row = selectedRow {
-          detailInspector(row)
-            .frame(minHeight: 150, idealHeight: 185, maxHeight: 260)
+      if rows.isEmpty {
+        ContentUnavailableView(
+          filterTab == .failed ? "当前没有异常连接" : "暂无匹配连接",
+          systemImage: filterTab == .failed ? "checkmark.circle" : "point.3.connected.trianglepath.dotted",
+          description: Text(filterTab == .failed ? "所有近期连接均正常响应。" : "发起网络请求或清空筛选条件后即可在此查看实时连接。"))
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        VSplitView {
+          tableView(rows: rows)
+            .frame(minHeight: 280)
+          if let row = selectedRow {
+            detailInspector(row)
+              .frame(minHeight: 155, idealHeight: 195, maxHeight: 270)
+          }
         }
       }
     }
@@ -102,7 +120,8 @@ struct RelayConnectionsView: View {
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
           chip("全部", active: filterTab == .all, tint: LukouPalette.accent) { filterTab = .all }
-          chip("异常", active: filterTab == .failed, tint: LukouPalette.red) { filterTab = .failed }
+          let anomalies = anomalyCount
+          chip(anomalies > 0 ? "异常 \(anomalies)" : "异常", active: filterTab == .failed, tint: LukouPalette.red) { filterTab = .failed }
           ForEach(model.proxyGroups) { g in
             let style = GroupBadge.style(for: g.name)
             chip(style.label, active: filterTab == .group(g.name), tint: style.tint) { filterTab = .group(g.name) }
@@ -117,6 +136,7 @@ struct RelayConnectionsView: View {
           .foregroundStyle(.secondary)
           .padding(.horizontal, 8).padding(.vertical, 3)
           .background(.quaternary.opacity(0.4), in: Capsule())
+          .fixedSize()
       }
 
       TextField("搜索域名 / 进程 / 分组", text: $searchText)
@@ -125,6 +145,7 @@ struct RelayConnectionsView: View {
 
       Button("清理历史") { Task { await model.clearConnectionHistory() } }
         .controlSize(.small)
+        .fixedSize()
         .disabled(model.relayConnections.allSatisfy(\.isActive))
     }
     .padding(.horizontal, 14)
@@ -149,24 +170,31 @@ struct RelayConnectionsView: View {
           .font(.caption.monospacedDigit())
           .foregroundStyle(.secondary)
       }
-      .width(68)
+      .width(64)
 
       TableColumn("状态", value: \.statusRank) { r in
+        let tip = r.connection.upstreamError ?? r.connection.closeReason?.explanation ?? r.status.label
         Text(r.status.label)
           .font(.caption.weight(r.status.isFailure ? .semibold : .regular))
           .foregroundStyle(statusColor(r.status))
           .lineLimit(1)
+          .help(tip)
       }
-      .width(min: 70, ideal: 95)
+      .width(min: 66, ideal: 76)
 
       TableColumn("目标主机", value: \.host) { r in
         Text(r.port > 0 && r.port != 443 && r.port != 80 ? "\(r.host):\(r.port)" : r.host)
           .lineLimit(1)
       }
-      .width(min: 200, ideal: 280)
+      .width(min: 165, ideal: 225)
 
       TableColumn("策略", value: \.routeGroup) { r in
         let style = GroupBadge.style(for: r.routeGroup)
+        let routeDisplay: String = {
+          if r.exitNode != r.routeGroup { return "\(style.label) → \(r.exitNode)" }
+          if r.connection.isFallbackDirect { return "DIRECT · 兜底" }
+          return style.label
+        }()
         Menu {
           let suffix = DomainNameGrouping.groupingSuffix(for: r.host)
           Section("根域 \(suffix)") {
@@ -182,30 +210,30 @@ struct RelayConnectionsView: View {
             }
           }
         } label: {
-          Text(r.exitNode == r.routeGroup ? style.label : "\(style.label) → \(r.exitNode)")
+          Text(routeDisplay)
             .foregroundStyle(style.tint)
             .lineLimit(1)
         }
         .menuStyle(.borderlessButton)
       }
-      .width(min: 140, ideal: 210)
+      .width(min: 135, ideal: 185)
 
       TableColumn("首字节", value: \.firstByteMs) { r in
-        Text(r.firstByteMs == Int.max ? "—" : "\(r.firstByteMs)ms")
+        Text(r.firstByteMs == Int.max ? "—" : DurationFormat.precise(Double(r.firstByteMs) / 1_000.0))
           .font(.caption.monospacedDigit())
           .foregroundStyle(r.firstByteMs < 200 ? LukouPalette.green : r.firstByteMs < 600 ? LukouPalette.amber : .secondary)
       }
-      .width(66)
+      .width(62)
 
       TableColumn("协议", value: \.proto) { r in
         Text(r.proto).font(.caption.monospaced()).foregroundStyle(.secondary)
       }
-      .width(56)
+      .width(52)
 
       TableColumn("应用", value: \.processName) { r in
         Text(r.processName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
       }
-      .width(min: 80, ideal: 110)
+      .width(min: 76, ideal: 95)
     }
     .alternatingRowBackgrounds(.disabled)
     .contextMenu(forSelectionType: UUID.self) { ids in
@@ -233,23 +261,59 @@ struct RelayConnectionsView: View {
   private func detailInspector(_ row: Row) -> some View {
     let c = row.connection
     let chain = model.friendlyChain(for: c)
+    let suffix = DomainNameGrouping.groupingSuffix(for: row.host)
+    let normHost = DomainNameGrouping.normalize(row.host)
+    let geo = model.hostGeoCache[normHost]
     return ScrollView {
       VStack(alignment: .leading, spacing: 8) {
-        HStack {
-          Text(c.destination).font(.headline)
+        HStack(spacing: 8) {
+          Text(c.destination).font(.headline).lineLimit(1)
           Spacer()
+          if c.suggestsProxy, let def = model.defaultGroup {
+            Button("根域 \(suffix) 走「\(def.name)」") {
+              Task { await model.applyProxyRouting(hosts: [row.host], target: .group(def.id), forceExact: false) }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .fixedSize()
+          }
+          Menu("改策略") {
+            Section("根域 \(suffix)") {
+              ProxyTargetMenuContent(groups: model.proxyGroups, currentTarget: row.routeGroup) { target in
+                Task { await model.applyProxyRouting(hosts: [row.host], target: target, forceExact: false) }
+              }
+            }
+            if suffix != normHost {
+              Section("仅此域名 \(row.host)") {
+                ProxyTargetMenuContent(groups: model.proxyGroups, currentTarget: row.routeGroup) { target in
+                  Task { await model.applyProxyRouting(hosts: [row.host], target: target, forceExact: true) }
+                }
+              }
+            }
+          }
+          .controlSize(.small)
+          .fixedSize()
           if c.isActive {
             Button("断开连接", role: .destructive) { Task { await model.disconnectRelay(c.id) } }
               .controlSize(.small)
+              .fixedSize()
           }
-          Button("复制域名") { Pasteboard.copy(row.host) }.controlSize(.small)
+          Button("复制域名") { Pasteboard.copy(row.host) }
+            .controlSize(.small)
+            .fixedSize()
         }
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
           detailRow("路由链路", chain.isEmpty ? "—" : chain.joined(separator: " → "))
           detailRow("命中规则", c.rule.map(RelayRuleText.short) ?? "—")
+          if let geo, let label = geo.shortLabel {
+            detailRow("归属地", geo.resolvedIP.map { "\(label)（\($0)）" } ?? label)
+          }
           detailRow("入站 / 协议", "\(c.inbound.rawValue) · \(c.applicationProtocol.rawValue)")
           detailRow("首字节 / 时长", "\(c.firstByteDuration.map(DurationFormat.precise) ?? "—") / \(DurationFormat.compact(c.duration))")
           detailRow("流量（上/下）", "\(ByteCountFormatter.string(fromByteCount: c.bytesUp, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: c.bytesDown, countStyle: .file))")
+          if !c.isActive, let reason = c.closeReason {
+            detailRow("结束状态", "\(reason.title) — \(reason.explanation)")
+          }
           if let tls = c.tls {
             detailRow("TLS", "\(tls.serverVersion ?? (tls.offeredTLS13 ? "TLS 1.3?" : "TLS")) · SNI \(tls.sni ?? "—") · ALPN \(tls.negotiatedALPN ?? tls.clientALPN.joined(separator: ","))")
           }

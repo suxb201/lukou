@@ -37,11 +37,37 @@ public struct BrowserRequestEvent: Codable, Equatable, Sendable {
   public var resourceType: String?, mimeType: String?, initiatorHost: String?
   public var phase: BrowserRequestPhase, startedAt: Int64, endedAt: Int64?
   public var statusCode: Int?, errorCode: String?, fromCache: Bool?, via: String?
+
+  public init(
+    id: UUID = UUID(), revision: Int = 1, pageId: UUID? = nil, tabId: Int = 0, host: String,
+    port: Int? = nil, scheme: String? = nil, method: String? = nil, path: String? = nil,
+    queryKeys: [String]? = nil, resourceType: String? = nil, mimeType: String? = nil,
+    initiatorHost: String? = nil, phase: BrowserRequestPhase, startedAt: Int64,
+    endedAt: Int64? = nil, statusCode: Int? = nil, errorCode: String? = nil,
+    fromCache: Bool? = nil, via: String? = nil
+  ) {
+    self.id = id; self.revision = revision; self.pageId = pageId; self.tabId = tabId; self.host = host
+    self.port = port; self.scheme = scheme; self.method = method; self.path = path; self.queryKeys = queryKeys
+    self.resourceType = resourceType; self.mimeType = mimeType; self.initiatorHost = initiatorHost
+    self.phase = phase; self.startedAt = startedAt; self.endedAt = endedAt
+    self.statusCode = statusCode; self.errorCode = errorCode; self.fromCache = fromCache; self.via = via
+  }
 }
 
 public struct BrowserObservationBatch: Codable, Equatable, Sendable {
   public var protocolVersion: Int, browserSessionId: UUID, sequence: Int, sentAt: Int64
   public var pages: [BrowserPageSnapshot], events: [BrowserRequestEvent], hosts: [String]?, droppedCount: Int?
+
+  public init(
+    protocolVersion: Int = BrowserObservationContract.protocolVersion,
+    browserSessionId: UUID, sequence: Int, sentAt: Int64,
+    pages: [BrowserPageSnapshot] = [], events: [BrowserRequestEvent] = [],
+    hosts: [String]? = nil, droppedCount: Int? = nil
+  ) {
+    self.protocolVersion = protocolVersion; self.browserSessionId = browserSessionId
+    self.sequence = sequence; self.sentAt = sentAt
+    self.pages = pages; self.events = events; self.hosts = hosts; self.droppedCount = droppedCount
+  }
 
   public func validated() throws -> BrowserObservationBatch {
     guard protocolVersion == BrowserObservationContract.protocolVersion,
@@ -50,15 +76,17 @@ public struct BrowserObservationBatch: Codable, Equatable, Sendable {
       (hosts?.count ?? 0) <= BrowserObservationContract.maxHostsPerBatch
     else { throw BrowserObservationError.invalidMessage }
 
-    let cleanPages: [BrowserPageSnapshot] = try pages.map { var p = $0
+    let cleanPages: [BrowserPageSnapshot] = pages.compactMap { page in
+      var p = page
       p.host = DomainNameGrouping.normalize(p.host)
-      guard BrowserObservationContract.validHost(p.host) else { throw BrowserObservationError.invalidMessage }
+      guard BrowserObservationContract.validHost(p.host) else { return nil }
       if let t = p.title { p.title = String(String.UnicodeScalarView(t.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })).prefix(240).description }
       return p
     }
-    let cleanEvents: [BrowserRequestEvent] = try events.map { var e = $0
+    let cleanEvents: [BrowserRequestEvent] = events.compactMap { event in
+      var e = event
       e.host = DomainNameGrouping.normalize(e.host)
-      guard BrowserObservationContract.validHost(e.host) else { throw BrowserObservationError.invalidMessage }
+      guard BrowserObservationContract.validHost(e.host) else { return nil }
       if let ih = e.initiatorHost { let n = DomainNameGrouping.normalize(ih); e.initiatorHost = BrowserObservationContract.validHost(n) ? n : nil }
       e.path = BrowserObservationContract.sanitizeASCII(e.path, maxLength: 256)
       e.queryKeys = e.queryKeys.map { Array($0.prefix(24).compactMap { BrowserObservationContract.sanitizeASCII($0, maxLength: 64) }) }
@@ -93,16 +121,25 @@ public struct BrowserResourceRouteCommand: Codable, Equatable, Sendable {
 
 public struct BrowserRouteDecision: Codable, Equatable, Sendable {
   public var host: String, suffix: String, kind: String, label: String
-  public var rule: String?, targetId: String?, path: [String]?, isFallback: Bool?
-  public init(host: String, suffix: String, kind: String, label: String, rule: String? = nil, targetId: String? = nil, path: [String]? = nil, isFallback: Bool? = nil) {
+  public var rule: String?, targetId: String?, path: [String]?, isFallback: Bool?, isTemporary: Bool?
+  public init(host: String, suffix: String, kind: String, label: String, rule: String? = nil, targetId: String? = nil, path: [String]? = nil, isFallback: Bool? = nil, isTemporary: Bool? = nil) {
     self.host = host; self.suffix = suffix; self.kind = kind; self.label = label
-    self.rule = rule; self.targetId = targetId; self.path = path; self.isFallback = isFallback
+    self.rule = rule; self.targetId = targetId; self.path = path; self.isFallback = isFallback; self.isTemporary = isTemporary
   }
 }
 
 public struct BrowserBridgeRequest: Codable, Equatable, Sendable {
   public var type: String, protocolVersion: Int, requestId: String?
   public var batch: BrowserObservationBatch?, hosts: [String]?, routingMode: RoutingMode?, resourceRoute: BrowserResourceRouteCommand?
+
+  public init(
+    type: String, protocolVersion: Int = BrowserObservationContract.protocolVersion,
+    requestId: String? = nil, batch: BrowserObservationBatch? = nil,
+    hosts: [String]? = nil, routingMode: RoutingMode? = nil, resourceRoute: BrowserResourceRouteCommand? = nil
+  ) {
+    self.type = type; self.protocolVersion = protocolVersion; self.requestId = requestId
+    self.batch = batch; self.hosts = hosts; self.routingMode = routingMode; self.resourceRoute = resourceRoute
+  }
 }
 
 public struct BrowserObservationReply: Codable, Equatable, Sendable {
@@ -183,6 +220,27 @@ public final class BrowserObservationStore {
 
   public func observedHosts(sessionId: UUID, pageId: UUID) -> [String] {
     Array(pageHosts[SessionKey(session: sessionId, id: pageId)] ?? []).sorted()
+  }
+
+  public func recentEvents(since cutoff: Date) -> [BrowserRequestEvent] {
+    let cutoffMs = Int64(cutoff.timeIntervalSince1970 * 1_000)
+    var out: [BrowserRequestEvent] = []
+    for stored in events.values {
+      let ev = stored.event
+      let ref = ev.endedAt ?? ev.startedAt
+      if ref >= cutoffMs || (ev.phase == .pending && stored.receivedAt >= cutoff) {
+        out.append(ev)
+      }
+    }
+    return out
+  }
+
+  public func knownPageHosts(sessionId: UUID) -> [UUID: String] {
+    var out: [UUID: String] = [:]
+    for (key, page) in pages where key.session == sessionId {
+      out[key.id] = page.host
+    }
+    return out
   }
 
   public func clear() {

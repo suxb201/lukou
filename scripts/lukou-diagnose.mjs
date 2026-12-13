@@ -66,19 +66,31 @@ function matchRule(host, ruleSet) {
 
 // ---- mihomo.log ----
 const mihomoLine = /^time="([^"]+)".*?msg="\[(TCP|UDP)\] \S+ --> (\S+?):(\d+) match (\S+?)(?:\(([^)]*)\))? using (.+?)"$/;
+const mihomoWarnLine = /^time="([^"]+)".*?msg="\[(TCP|UDP)\] dial (\S+)(?: \(match ([^/)]+)\/([^)]*)\))? \S+ --> (\S+?):(\d+) error: (.+?)"$/;
 function parseMihomoLog(text, sinceMs = 0) {
   const result = new Map();
   for (const line of text.split("\n")) {
     const first = /^time="([^"]+)"/.exec(line);
     if (first && result.start === undefined) result.start = Date.parse(first[1].replace(/(\.\d{3})\d*/, "$1"));
     const m = mihomoLine.exec(line);
-    if (!m) continue;
-    const t = Date.parse(m[1].replace(/(\.\d{3})\d*/, "$1"));
-    if (!(t >= sinceMs)) continue;
-    const host = m[3].toLowerCase();
-    const entry = {t, network: m[2], port: Number(m[4]), rule: m[5], detail: m[6] || "", outbound: m[7]};
-    if (!result.has(host)) result.set(host, []);
-    result.get(host).push(entry);
+    if (m) {
+      const t = Date.parse(m[1].replace(/(\.\d{3})\d*/, "$1"));
+      if (!(t >= sinceMs)) continue;
+      const host = m[3].toLowerCase();
+      const entry = {t, network: m[2], port: Number(m[4]), rule: m[5], detail: m[6] || "", outbound: m[7]};
+      if (!result.has(host)) result.set(host, []);
+      result.get(host).push(entry);
+      continue;
+    }
+    const w = mihomoWarnLine.exec(line);
+    if (w) {
+      const t = Date.parse(w[1].replace(/(\.\d{3})\d*/, "$1"));
+      if (!(t >= sinceMs)) continue;
+      const host = w[6].toLowerCase();
+      const entry = {t, network: w[2], port: Number(w[7]), rule: w[4] || "Match", detail: w[5] || "", outbound: w[3], error: w[8]};
+      if (!result.has(host)) result.set(host, []);
+      result.get(host).push(entry);
+    }
   }
   return result;
 }
@@ -96,13 +108,16 @@ function requestsFromDebug(records) {
   const requests = new Map();
   for (const r of records) {
     if (!r.rid || dropped.has(r.rid) || !["req.start", "req.headers", "req.end", "req.stalled"].includes(r.kind)) continue;
-    const item = requests.get(r.rid) || {id: r.rid, host: r.host, pageId: null, resourceType: r.type, startedAt: r.t,
-      phase: "pending", statusCode: null, error: null};
+    const item = requests.get(r.rid) || {id: r.rid, host: r.host, pageId: null, pageHost: null, resourceType: r.type, startedAt: r.t,
+      phase: "pending", statusCode: null, error: null, durationMs: null, path: null};
     if (r.kind === "req.start") item.startedAt = r.t;
     item.pageId = r.page || item.pageId;
+    item.pageHost = r.pageHost || item.pageHost;
     item.phase = r.phase;
     item.statusCode = r.status ?? item.statusCode;
     item.error = r.error || item.error;
+    if (Number.isFinite(r.durationMs)) item.durationMs = r.durationMs;
+    if (r.path) item.path = r.path;
     requests.set(r.rid, item);
   }
   return requests;
@@ -122,10 +137,14 @@ async function loadSources(home, sinceMs) {
   sources.requests = requestsFromDebug(sources.debug);
   const mihomoPath = join(home, ".lukou/runtime/mihomo.log");
   if (existsSync(mihomoPath)) sources.mihomo = parseMihomoLog(readFileSync(mihomoPath, "utf8"), sinceMs);
-  const rulesPath = join(home, ".lukou/rules.conf"), policyPath = join(home, ".lukou/policies.json");
+  const rulesPath = join(home, ".lukou/rules.conf");
+  const selectorPath = join(home, ".lukou/selectors.json"), policyPath = join(home, ".lukou/policies.json");
   if (existsSync(rulesPath)) {
     let policies = null;
-    try { policies = JSON.parse(readFileSync(policyPath, "utf8")); } catch { /* 没有分组文件也能诊断 */ }
+    for (const p of [selectorPath, policyPath]) {
+      if (!existsSync(p)) continue;
+      try { policies = JSON.parse(readFileSync(p, "utf8")); break; } catch { /* 没有分组文件也能诊断 */ }
+    }
     sources.ruleSet = parseRules(readFileSync(rulesPath, "utf8"), policies);
   }
   sources.available = {debug: sources.debug.length > 0, relay: sources.relay.length > 0,
@@ -144,16 +163,18 @@ function outcomeOf(request, now) {
 }
 
 const blank = host => ({host, requests: 0, outcomes: {}, types: {}, mediaAborted: 0, errors: {}, ids: new Set(), pageless: 0,
-  route: null, relay: null, findings: [], list: [], segments: []});
+  slowRequests: [], route: null, relay: null, findings: [], list: [], segments: []});
 
 // ---- 核心：把各数据源按主机关联，生成报告 ----
 function diagnose(sources, options = {}) {
   const now = options.now ?? Date.now();
   const stallSeconds = options.stallSeconds ?? 10;
-  // 页面的主机取自它的 main_frame 请求；窗口内没出现主文档的页面无从命名，只能按主机匹配。
+  // 页面的主机取自它的 main_frame 请求或扩展上报的 pageHost；窗口内没出现主文档的页面也能按 pageHost 归属。
   const pageHosts = new Map();
-  for (const request of sources.requests.values())
+  for (const request of sources.requests.values()) {
     if (request.pageId && request.resourceType === "main_frame") pageHosts.set(request.pageId, request.host);
+    else if (request.pageId && request.pageHost && !pageHosts.has(request.pageId)) pageHosts.set(request.pageId, request.pageHost);
+  }
   const entries = [...sources.requests.values()].map(request => ({request,
     page: pageHosts.has(request.pageId) ? {id: request.pageId, host: pageHosts.get(request.pageId)} : null}));
   // 选页面：--page 按页面主机/标题；--host 取包含该主机请求的页面，用其余主机做对照。
@@ -177,6 +198,9 @@ function diagnose(sources, options = {}) {
     row.types[request.resourceType] = (row.types[request.resourceType] || 0) + 1;
     if (outcome === "cancelled" && mediaTypes.has(request.resourceType)) row.mediaAborted++;
     if (request.error) row.errors[request.error.replace(/^net::/, "")] = (row.errors[request.error.replace(/^net::/, "")] || 0) + 1;
+    if (Number.isFinite(request.durationMs) && request.durationMs >= stalledAfterMs && !mediaTypes.has(request.resourceType) && request.resourceType !== "websocket") {
+      row.slowRequests.push({ms: request.durationMs, status: request.statusCode, path: request.path || "/"});
+    }
   }
   // 页面外（tabId<0 / 没有页面归属）的请求：只有 --host 或无过滤时按主机归入。
   const wantedHost = host => !options.host || hostMatches(host, options.host) || hosts.has(host);
@@ -360,6 +384,11 @@ export function render(report) {
     if (row.relay) {
       const x = row.relay;
       out.push(`  中继：${x.connections} 个连接 · ↓${size(x.bytesDown)} ↑${size(x.bytesUp)} · 零字节关闭 ${x.zeroByte} · 无首字节 ${x.noFirstByte}${x.firstByteMedianMs != null ? ` · 首字节中位 ${x.firstByteMedianMs}ms` : ""} · 关闭原因 ${Object.entries(x.reasons).map(([k, v]) => `${k}×${v}`).join(" ")}`);
+    }
+    if (row.slowRequests?.length) {
+      const top = row.slowRequests.slice().sort((a, b) => b.ms - a.ms).slice(0, 3)
+        .map(s => `${s.path} (${s.ms}ms${s.status ? ` HTTP ${s.status}` : ""})`).join("；");
+      out.push(`  慢请求（≥${stalledAfterMs}ms 共 ${row.slowRequests.length} 次）：${top}`);
     }
     for (const finding of row.findings) out.push(`  ⚠ ${finding.text}`);
   }

@@ -7,6 +7,7 @@ struct OutboundsView: View {
   private enum SidebarChoice: Hashable { case group(String), allNodes }
 
   @State private var choice: SidebarChoice = .allNodes
+  @State private var hasInitializedChoice = false
   @State private var searchText = ""
   @State private var selectedNodeIDs: Set<UUID> = []
   @State private var sortOrder: [KeyPathComparator<NodeRow>] = [.init(\.delayRank, order: .forward)]
@@ -64,14 +65,17 @@ struct OutboundsView: View {
   var body: some View {
     HSplitView {
       sidebar
-        .frame(minWidth: 210, idealWidth: 240, maxWidth: 280)
+        .frame(minWidth: 195, idealWidth: 215, maxWidth: 250)
       detailPane
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .navigationTitle("节点")
     .onAppear {
-      if case .allNodes = choice, let def = model.defaultGroup {
-        choice = .group(def.id)
+      if !hasInitializedChoice {
+        hasInitializedChoice = true
+        if case .allNodes = choice, let def = model.defaultGroup {
+          choice = .group(def.id)
+        }
       }
     }
     .sheet(item: $editingGroup) { group in
@@ -165,36 +169,44 @@ struct OutboundsView: View {
     let testableIDs = rows.map(\.id)
 
     return VStack(spacing: 0) {
-      HStack(spacing: 10) {
+      HStack(spacing: 8) {
         if let g = selectedGroup {
           let style = GroupBadge.style(for: g.name)
           Label(style.label, systemImage: style.symbol)
             .font(.headline)
             .foregroundStyle(style.tint)
+            .lineLimit(1)
+            .fixedSize()
           if let f = g.filter {
-            Text("正则：\(f.include)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text("正则：\(f.include)")
+              .font(.caption).foregroundStyle(.secondary)
+              .lineLimit(1).truncationMode(.tail)
+              .layoutPriority(-1)
+              .help(f.include)
           }
         } else {
-          Text("全部节点").font(.headline)
+          Text("全部节点").font(.headline).fixedSize()
         }
 
-        Spacer()
+        Spacer(minLength: 6)
 
         TextField("筛选节点 / 服务器", text: $searchText)
           .textFieldStyle(.roundedBorder)
-          .frame(width: 190)
+          .frame(minWidth: 120, idealWidth: 155, maxWidth: 175)
 
         if let prog = model.delayProgress {
           Button { model.cancelDelayTests() } label: {
             Label("取消 (\(prog.done)/\(prog.total))", systemImage: "xmark.circle")
           }
           .controlSize(.small)
+          .fixedSize()
         } else {
           Button { model.testDelays(for: testableIDs) } label: {
             Label("测延迟", systemImage: "speedometer")
           }
           .disabled(!model.isConnected || testableIDs.isEmpty)
           .controlSize(.small)
+          .fixedSize()
         }
 
         if let g = selectedGroup {
@@ -203,9 +215,11 @@ struct OutboundsView: View {
           }
           .disabled(!model.isConnected || testableIDs.isEmpty)
           .controlSize(.small)
+          .fixedSize()
 
           Button("编辑") { editingGroup = g }
             .controlSize(.small)
+            .fixedSize()
         }
       }
       .padding(.horizontal, 14)
@@ -231,33 +245,34 @@ struct OutboundsView: View {
               Text(row.name).lineLimit(1)
             }
           }
-          .width(min: 180, ideal: 260)
+          .width(min: 118, ideal: 138)
 
           TableColumn("协议", value: \.proto) { row in
             Text(row.proto).font(.caption.monospaced()).foregroundStyle(.secondary)
           }
-          .width(56)
+          .width(50)
 
           TableColumn("服务器", value: \.server) { row in
             Text(row.server).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
           }
-          .width(min: 130, ideal: 180)
+          .width(min: 115, ideal: 138)
 
           TableColumn("所属分组", value: \.groupSummary) { row in
             Text(row.groupSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
           }
-          .width(min: 90, ideal: 130)
+          .width(min: 74, ideal: 92)
 
           TableColumn("延迟", value: \.delayRank) { row in
             DelayBadge(status: row.delayStatus)
           }
-          .width(68)
+          .width(56)
 
           TableColumn("操作") { row in
             if let g = selectedGroup ?? model.defaultGroup {
+              let isMember = selectedGroup != nil || (model.groupsByNodeID[row.id]?.contains(where: { $0.id == g.id }) == true)
               if row.isActiveInSelectedGroup {
                 Text("当前").font(.caption).foregroundStyle(LukouPalette.green)
-              } else {
+              } else if isMember {
                 Button("使用") {
                   Task { await model.selectNode(row.id, inGroup: g.id) }
                 }
@@ -266,7 +281,7 @@ struct OutboundsView: View {
               }
             }
           }
-          .width(60)
+          .width(56)
         }
         .alternatingRowBackgrounds(.disabled)
         .contextMenu(forSelectionType: UUID.self) { ids in
@@ -274,6 +289,12 @@ struct OutboundsView: View {
           if let g = selectedGroup, let first = targets.first {
             Button("设为「\(g.name)」当前节点") {
               Task { await model.selectNode(first, inGroup: g.id) }
+            }
+          } else if let first = targets.first, let memberGroups = model.groupsByNodeID[first], !memberGroups.isEmpty {
+            ForEach(memberGroups) { g in
+              Button("设为「\(g.name)」当前节点") {
+                Task { await model.selectNode(first, inGroup: g.id) }
+              }
             }
           }
           Button("测所选节点延迟") { model.testDelays(for: targets) }
@@ -317,6 +338,13 @@ private struct GroupEditorSheet: View {
     _manualNodeIDs = State(initialValue: Set(existing?.nodeIDs ?? []))
   }
 
+  private var compiledPreviewFilter: NodeNameFilter.Compiled? {
+    let inc = includeRegex.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !inc.isEmpty else { return nil }
+    let exc = excludeRegex.trimmingCharacters(in: .whitespacesAndNewlines)
+    return NodeNameFilter.Compiled(NodeNameFilter(include: inc, exclude: exc.isEmpty ? nil : exc))
+  }
+
   private var previewMatchCount: Int {
     let inc = includeRegex.trimmingCharacters(in: .whitespacesAndNewlines)
     let exc = excludeRegex.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -326,6 +354,7 @@ private struct GroupEditorSheet: View {
   }
 
   var body: some View {
+    let compiled = compiledPreviewFilter
     VStack(alignment: .leading, spacing: 12) {
       Text(existing == nil ? "新建用途分组" : "编辑分组「\(existing!.name)」").font(.headline)
 
@@ -335,7 +364,7 @@ private struct GroupEditorSheet: View {
         TextField("正则排除（可选）", text: $excludeRegex)
       }
       .formStyle(.grouped)
-      .frame(height: 145)
+      .fixedSize(horizontal: false, vertical: true)
 
       HStack {
         Text("手动附加节点（已选 \(manualNodeIDs.count) · 总命中 \(previewMatchCount)）").font(.subheadline)
@@ -346,10 +375,18 @@ private struct GroupEditorSheet: View {
       List {
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         ForEach(model.nodes.filter { q.isEmpty || $0.name.lowercased().contains(q) }) { node in
-          Toggle(node.name, isOn: Binding(
-            get: { manualNodeIDs.contains(node.id) },
-            set: { if $0 { manualNodeIDs.insert(node.id) } else { manualNodeIDs.remove(node.id) } }
-          ))
+          HStack {
+            Toggle(node.name, isOn: Binding(
+              get: { manualNodeIDs.contains(node.id) },
+              set: { if $0 { manualNodeIDs.insert(node.id) } else { manualNodeIDs.remove(node.id) } }
+            ))
+            if compiled?.matches(node.name) == true {
+              Spacer()
+              Text("正则命中")
+                .font(.caption2)
+                .foregroundStyle(LukouPalette.green)
+            }
+          }
         }
       }
       .frame(height: 190)
