@@ -4,7 +4,7 @@
 
 # 路口 · Lukou
 
-**macOS 原生本地 HTTP/SOCKS5 代理 —— 零 TUN、零系统代理、零 HTTPS 解密。**
+**macOS 原生本地 HTTP/SOCKS5 代理 —— 无需内置规则，网站自动代理。**
 
 <br />
 
